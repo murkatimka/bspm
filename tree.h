@@ -15,7 +15,7 @@ typedef struct {
     double y;
     double width;
     double height;
-} Rect;
+} TreeRect;
 
 /*
  * SPLIT_HORIZONTAL splits along the x axis: first child is left, second is right.
@@ -40,7 +40,7 @@ typedef enum {
 } FlipAxis;
 
 typedef struct Node {
-    Rect rect;
+    TreeRect rect;
     SplitType split_type;
     double split_ratio;
     uint32_t window_id;
@@ -54,13 +54,13 @@ typedef struct Node {
 
 typedef struct Tree {
     Node *root;
-    Rect bounds;
+    TreeRect bounds;
     double window_gap;
     double top_padding;
 } Tree;
 
 /* Initialize an empty tree with the default gap (8) and no top padding. */
-void tree_init(Tree *tree, Rect bounds);
+void tree_init(Tree *tree, TreeRect bounds);
 
 /* Update spacing parameters and recompute the layout. Negative values become 0. */
 void tree_set_gap(Tree *tree, double window_gap, double top_padding);

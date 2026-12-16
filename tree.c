@@ -55,7 +55,7 @@ static void swap_children(Node *node)
     node->second_child = tmp;
 }
 
-static void layout_node(Node *node, Rect cell, double gap)
+static void layout_node(Node *node, TreeRect cell, double gap)
 {
     node->rect = cell;
 
@@ -75,20 +75,20 @@ static void layout_node(Node *node, Rect cell, double gap)
 
     if (node->split_type == SPLIT_HORIZONTAL) {
         double first_width = cell.width * ratio;
-        Rect first = {cell.x, cell.y, first_width, cell.height};
-        Rect second = {cell.x + first_width, cell.y, cell.width - first_width, cell.height};
+        TreeRect first = {cell.x, cell.y, first_width, cell.height};
+        TreeRect second = {cell.x + first_width, cell.y, cell.width - first_width, cell.height};
         layout_node(node->first_child, first, gap);
         layout_node(node->second_child, second, gap);
     } else {
         double first_height = cell.height * ratio;
-        Rect first = {cell.x, cell.y, cell.width, first_height};
-        Rect second = {cell.x, cell.y + first_height, cell.width, cell.height - first_height};
+        TreeRect first = {cell.x, cell.y, cell.width, first_height};
+        TreeRect second = {cell.x, cell.y + first_height, cell.width, cell.height - first_height};
         layout_node(node->first_child, first, gap);
         layout_node(node->second_child, second, gap);
     }
 }
 
-void tree_init(Tree *tree, Rect bounds)
+void tree_init(Tree *tree, TreeRect bounds)
 {
     if (tree == NULL) {
         return;
@@ -133,7 +133,7 @@ void tree_layout(Tree *tree)
     }
 
     double gap = tree->window_gap < 0.0 ? 0.0 : tree->window_gap;
-    Rect available = {
+    TreeRect available = {
         tree->bounds.x,
         tree->bounds.y + padding,
         tree->bounds.width,
@@ -404,8 +404,8 @@ static void find_neighbor_dfs(const Node *node, const Node *target,
     }
 
     if (node != target && node_is_leaf(node)) {
-        const Rect *r = &node->rect;
-        const Rect *t = &target->rect;
+        const TreeRect *r = &node->rect;
+        const TreeRect *t = &target->rect;
         double overlap = 0.0;
         double gap = 0.0;
         bool candidate = false;

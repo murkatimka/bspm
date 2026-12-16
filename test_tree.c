@@ -41,7 +41,7 @@ static double abs_d(double value)
 
 static void setup_two(Tree *tree, Node **first, Node **second)
 {
-    Rect screen = {0.0, 0.0, 1000.0, 600.0};
+    TreeRect screen = {0.0, 0.0, 1000.0, 600.0};
     tree_init(tree, screen);
     *first = tree_insert(tree, NULL, 1, (void *)(uintptr_t)1);
     *second = tree_insert(tree, *first, 2, (void *)(uintptr_t)2);
@@ -49,7 +49,7 @@ static void setup_two(Tree *tree, Node **first, Node **second)
 
 static void setup_three(Tree *tree, Node **w1, Node **w2, Node **w3)
 {
-    Rect screen = {0.0, 0.0, 1000.0, 600.0};
+    TreeRect screen = {0.0, 0.0, 1000.0, 600.0};
     tree_init(tree, screen);
     tree_insert(tree, NULL, 1, NULL);
     Node *leaf2 = tree_insert(tree, tree_find_window(tree, 1), 2, NULL);
@@ -62,7 +62,7 @@ static void setup_three(Tree *tree, Node **w1, Node **w2, Node **w3)
 static void test_insert_and_layout(void)
 {
     Tree tree;
-    Rect screen = {0.0, 0.0, 1000.0, 600.0};
+    TreeRect screen = {0.0, 0.0, 1000.0, 600.0};
     tree_init(&tree, screen);
 
     CHECK_NEAR(tree.window_gap, 8.0);
@@ -126,7 +126,7 @@ static void test_insert_and_layout(void)
 static void test_top_padding(void)
 {
     Tree tree;
-    Rect screen = {0.0, 0.0, 800.0, 600.0};
+    TreeRect screen = {0.0, 0.0, 800.0, 600.0};
     tree_init(&tree, screen);
     tree_set_gap(&tree, 8.0, 40.0);
 
@@ -302,8 +302,8 @@ static void test_swap(void)
     Node *w3;
     setup_three(&tree, &w1, &w2, &w3);
 
-    Rect w1_rect = w1->rect;
-    Rect w3_rect = w3->rect;
+    TreeRect w1_rect = w1->rect;
+    TreeRect w3_rect = w3->rect;
     w1->floating = true;
     w1->hidden = true;
 

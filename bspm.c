@@ -1,8 +1,13 @@
 #include <CoreFoundation/CoreFoundation.h>
 
-/* Stage 1 skeleton: daemon event loop and IPC are added in later stages. */
+#include "ax.h"
+
 int main(void)
 {
+    if (!ax_check_permissions()) {
+        return 1;
+    }
+
     CFRunLoopRun();
     return 0;
 }

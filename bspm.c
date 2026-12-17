@@ -40,6 +40,10 @@
 #define LAYOUT_EVENT_COOLDOWN_SEC 0.25
 #define SELF_APPLY_GUARD_SEC 0.15
 #define RESIZE_SYNC_DEBOUNCE_SEC 0.090
+#define MOVE_SNAP_DEBOUNCE_SEC 0.140
+#define MOVE_MOUSE_POLL_SEC 0.060
+#define MOVE_SNAP_TOLERANCE_PX 6.0
+#define MOVE_WARN_COOLDOWN_SEC 3.0
 #define CMD_W_GUARD_SEC 0.700
 #define PENDING_FOCUS_DESKTOP_DELAY_SEC 0.080
 #define DESTROY_FOCUS_RECHECK_SEC 0.120
@@ -129,6 +133,9 @@ typedef struct Daemon {
     CFAbsoluteTime self_apply_guard_until;
     CFRunLoopTimerRef resize_sync_timer;
     AXUIElementRef pending_resize_ax;
+    CFAbsoluteTime last_move_warn_time;
+    CFRunLoopTimerRef move_sync_timer;
+    AXUIElementRef pending_move_ax;
     CFRunLoopTimerRef rc_timer;
     bool shutting_down;
     bool restoring_state;
@@ -197,7 +204,9 @@ static volatile sig_atomic_t g_signal_write_fd = -1;
 static void state_save(Daemon *d);
 static void state_load(Daemon *d);
 static void cancel_resize_timer(Daemon *d);
+static void cancel_move_timer(Daemon *d);
 static void handle_window_resized(Daemon *daemon, AXUIElementRef element);
+static void handle_window_moved(Daemon *daemon, AXUIElementRef element);
 static void ensure_active_focus_after_change(Daemon *daemon,
                                              uint32_t previous_focus_id);
 static void record_window_destroyed(Daemon *daemon, pid_t pid);
@@ -713,6 +722,8 @@ static void unobserve_window(Daemon *daemon, Node *node)
             if (observer != NULL) {
                 (void)AXObserverRemoveNotification(observer, element,
                                                    kAXResizedNotification);
+                (void)AXObserverRemoveNotification(observer, element,
+                                                   kAXMovedNotification);
             }
             ax_unobserve_window_destroyed(observer, element);
         }
@@ -720,6 +731,10 @@ static void unobserve_window(Daemon *daemon, Node *node)
     if (daemon->pending_resize_ax != NULL &&
         CFEqual(daemon->pending_resize_ax, element)) {
         cancel_resize_timer(daemon);
+    }
+    if (daemon->pending_move_ax != NULL &&
+        CFEqual(daemon->pending_move_ax, element)) {
+        cancel_move_timer(daemon);
     }
     tracked_remove(daemon, node->window_id);
 }
@@ -744,6 +759,9 @@ static void observe_window(Daemon *daemon, uint32_t window_id, pid_t pid,
     if (observer != NULL) {
         (void)AXObserverAddNotification(observer, element,
                                         kAXResizedNotification,
+                                        app->observer);
+        (void)AXObserverAddNotification(observer, element,
+                                        kAXMovedNotification,
                                         app->observer);
     }
 }
@@ -1888,12 +1906,18 @@ static void detach_node_notifications(Daemon *daemon, Node *node, pid_t pid)
         CFEqual(daemon->pending_resize_ax, old_ref)) {
         cancel_resize_timer(daemon);
     }
+    if (daemon->pending_move_ax != NULL &&
+        CFEqual(daemon->pending_move_ax, old_ref)) {
+        cancel_move_timer(daemon);
+    }
     AppObserver *app = pid > 0 ? find_observer(daemon, pid) : NULL;
     if (app != NULL && app->observer != NULL) {
         AXObserverRef observer = ax_observer_get_ref(app->observer);
         if (observer != NULL) {
             (void)AXObserverRemoveNotification(observer, old_ref,
                                                kAXResizedNotification);
+            (void)AXObserverRemoveNotification(observer, old_ref,
+                                               kAXMovedNotification);
             ax_unobserve_window_destroyed(observer, old_ref);
         }
     }
@@ -2386,6 +2410,7 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
     }
 
     if (CFEqual(notification, kAXMovedNotification)) {
+        handle_window_moved(daemon, element);
         return;
     }
     if (CFEqual(notification, kAXResizedNotification)) {
@@ -2917,6 +2942,7 @@ static void reconfigure_displays(Daemon *daemon)
 {
     cancel_switch_timer(daemon);
     cancel_resize_timer(daemon);
+    cancel_move_timer(daemon);
     cancel_retry_sync_timer(daemon);
     cancel_focus_guard_timers(daemon);
     daemon->retry_sync_attempts = 0;
@@ -3417,6 +3443,183 @@ static void schedule_resize_sync_timer(Daemon *d, CFAbsoluteTime fire_date)
     }
     CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
     d->resize_sync_timer = timer;
+}
+
+static void move_sync_timer_cb(CFRunLoopTimerRef timer, void *info);
+
+static void cancel_move_timer(Daemon *d)
+{
+    if (d == NULL) {
+        return;
+    }
+    if (d->move_sync_timer != NULL) {
+        CFRunLoopTimerInvalidate(d->move_sync_timer);
+        CFRelease(d->move_sync_timer);
+        d->move_sync_timer = NULL;
+    }
+    if (d->pending_move_ax != NULL) {
+        CFRelease(d->pending_move_ax);
+        d->pending_move_ax = NULL;
+    }
+}
+
+static void schedule_move_sync_timer(Daemon *d, CFAbsoluteTime fire_date)
+{
+    if (d == NULL) {
+        return;
+    }
+    if (d->move_sync_timer != NULL &&
+        CFRunLoopTimerIsValid(d->move_sync_timer)) {
+        CFRunLoopTimerSetNextFireDate(d->move_sync_timer, fire_date);
+        return;
+    }
+    if (d->move_sync_timer != NULL) {
+        CFRunLoopTimerInvalidate(d->move_sync_timer);
+        CFRelease(d->move_sync_timer);
+        d->move_sync_timer = NULL;
+    }
+    CFRunLoopTimerContext context = {0, d, NULL, NULL, NULL};
+    CFRunLoopTimerRef timer =
+        CFRunLoopTimerCreate(kCFAllocatorDefault, fire_date, 0.0, 0, 0,
+                             move_sync_timer_cb, &context);
+    if (timer == NULL) {
+        if (d->pending_move_ax != NULL) {
+            CFRelease(d->pending_move_ax);
+            d->pending_move_ax = NULL;
+        }
+        return;
+    }
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    d->move_sync_timer = timer;
+}
+
+static Node *find_move_snap_target(Daemon *d, AXUIElementRef element,
+                                   int *desktop_index)
+{
+    if (d == NULL || element == NULL) {
+        return NULL;
+    }
+    int index = -1;
+    Node *node = find_node_by_ax_element(d, element, &index);
+    if (node == NULL || index != d->active_desktop) {
+        return NULL;
+    }
+    if (node->floating || node->hidden || node->ax_ref == NULL) {
+        return NULL;
+    }
+    if (node->rect.width <= 0.0 || node->rect.height <= 0.0) {
+        return NULL;
+    }
+    TrackedWindow *tracked = tracked_get(d, node->window_id);
+    if (tracked == NULL || tracked->is_hidden) {
+        return NULL;
+    }
+    if (ax_window_is_fullscreen(element) || ax_window_is_minimized(element)) {
+        return NULL;
+    }
+    if (desktop_index != NULL) {
+        *desktop_index = index;
+    }
+    return node;
+}
+
+static void handle_window_moved(Daemon *daemon, AXUIElementRef element)
+{
+    if (daemon == NULL || element == NULL || daemon->shutting_down ||
+        daemon->restoring_state || daemon->is_applying_layout) {
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now < daemon->self_apply_guard_until) {
+        return;
+    }
+    if (daemon->resize_sync_timer != NULL) {
+        return;
+    }
+    if (find_move_snap_target(daemon, element, NULL) == NULL) {
+        return;
+    }
+    if (daemon->pending_move_ax != NULL) {
+        CFRelease(daemon->pending_move_ax);
+    }
+    daemon->pending_move_ax = (AXUIElementRef)CFRetain(element);
+    schedule_move_sync_timer(daemon, now + MOVE_SNAP_DEBOUNCE_SEC);
+}
+
+static void move_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
+{
+    Daemon *d = (Daemon *)info;
+    if (d == NULL) {
+        return;
+    }
+    CFRunLoopTimerRef old_timer = d->move_sync_timer;
+    d->move_sync_timer = NULL;
+    if (old_timer != NULL) {
+        CFRunLoopTimerInvalidate(old_timer);
+        CFRelease(old_timer);
+    }
+    AXUIElementRef element = d->pending_move_ax;
+    d->pending_move_ax = NULL;
+    if (element == NULL) {
+        return;
+    }
+    (void)timer;
+
+    if (d->shutting_down || d->restoring_state || d->is_applying_layout) {
+        CFRelease(element);
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now < d->self_apply_guard_until || d->resize_sync_timer != NULL) {
+        CFRelease(element);
+        return;
+    }
+    if (find_move_snap_target(d, element, NULL) == NULL) {
+        CFRelease(element);
+        return;
+    }
+    /* Wait until mouse drag ends so we do not fight the cursor. */
+    if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,
+                                 kCGMouseButtonLeft)) {
+        d->pending_move_ax = element;
+        schedule_move_sync_timer(d, now + MOVE_MOUSE_POLL_SEC);
+        return;
+    }
+    Node *node = find_move_snap_target(d, element, NULL);
+    if (node == NULL) {
+        CFRelease(element);
+        return;
+    }
+    double ax_x = 0.0;
+    double ax_y = 0.0;
+    double ax_w = 0.0;
+    double ax_h = 0.0;
+    if (!ax_get_window_frame(element, &ax_x, &ax_y, &ax_w, &ax_h)) {
+        CFRelease(element);
+        return;
+    }
+    double dx = fabs(ax_x - node->rect.x);
+    double dy = fabs(ax_y - node->rect.y);
+    if (dx <= MOVE_SNAP_TOLERANCE_PX && dy <= MOVE_SNAP_TOLERANCE_PX) {
+        CFRelease(element);
+        return;
+    }
+
+    CGRect target = CGRectMake(node->rect.x, node->rect.y,
+                               node->rect.width, node->rect.height);
+    d->is_applying_layout = true;
+    d->self_apply_guard_until = CFAbsoluteTimeGetCurrent() + SELF_APPLY_GUARD_SEC;
+    ax_batch_begin();
+    (void)ax_move_resize(element, target);
+    ax_batch_end();
+    d->self_apply_guard_until = CFAbsoluteTimeGetCurrent() + SELF_APPLY_GUARD_SEC;
+    d->is_applying_layout = false;
+
+    if (now - d->last_move_warn_time >= MOVE_WARN_COOLDOWN_SEC) {
+        d->last_move_warn_time = now;
+        broadcast_warning(d, "it's keyboard-driven dude!");
+    }
+    CFRelease(element);
 }
 
 static Node *find_resize_sync_target(Daemon *d, AXUIElementRef element,
@@ -5193,6 +5396,7 @@ static void cleanup_daemon(Daemon *daemon)
 {
     cancel_switch_timer(daemon);
     cancel_resize_timer(daemon);
+    cancel_move_timer(daemon);
     cancel_retry_sync_timer(daemon);
     cancel_focus_guard_timers(daemon);
     if (daemon->rc_timer != NULL) {

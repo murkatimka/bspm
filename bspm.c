@@ -28,7 +28,7 @@
 #include "tree.h"
 
 #define SOCKET_PATH "/tmp/bspm.socket"
-#define STATE_PATH "/tmp/bspm.state"
+#define LEGACY_STATE_PATH "/tmp/bspm.state"
 #define DESKTOP_COUNT 9
 #define SCAN_INTERVAL_SECONDS 1.0
 #define COMMAND_MAX 512
@@ -2413,14 +2413,60 @@ static void sanitize_title(const char *src, char *dst, size_t cap)
     dst[out] = '\0';
 }
 
+static bool ensure_dir_exists(const char *path)
+{
+    struct stat st;
+    if (mkdir(path, 0700) == 0) {
+        return true;
+    }
+    if (errno == EEXIST && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return true;
+    }
+    return false;
+}
+
+static void resolve_state_path(char *out, size_t out_size, bool ensure_dir)
+{
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] != '\0') {
+        bool dir_ok = true;
+        if (ensure_dir) {
+            char dir[PATH_MAX];
+            const char *subdirs[] = {
+                "Library",
+                "Library/Application Support",
+                "Library/Application Support/bspm",
+            };
+            for (size_t i = 0; i < 3; i++) {
+                int dn = snprintf(dir, sizeof(dir), "%s/%s", home, subdirs[i]);
+                if (dn <= 0 || (size_t)dn >= sizeof(dir) || !ensure_dir_exists(dir)) {
+                    dir_ok = false;
+                    break;
+                }
+            }
+        }
+        if (dir_ok) {
+            int n = snprintf(out, out_size,
+                             "%s/Library/Application Support/bspm/bspm.state",
+                             home);
+            if (n > 0 && (size_t)n < out_size) {
+                return;
+            }
+        }
+    }
+    (void)snprintf(out, out_size, "%s", LEGACY_STATE_PATH);
+}
+
 static void state_save(Daemon *d)
 {
     if (d == NULL || d->shutting_down || d->restoring_state) {
         return;
     }
-    char temp_path[256];
+    char state_path[PATH_MAX];
+    resolve_state_path(state_path, sizeof(state_path), true);
+    char temp_path[PATH_MAX];
     int written = snprintf(temp_path, sizeof(temp_path), "%s.tmp.%ld",
-                           STATE_PATH, (long)getpid());
+                           state_path, (long)getpid());
     if (written <= 0 || (size_t)written >= sizeof(temp_path)) {
         return;
     }
@@ -2500,7 +2546,7 @@ static void state_save(Daemon *d)
         (void)unlink(temp_path);
         return;
     }
-    if (rename(temp_path, STATE_PATH) != 0) {
+    if (rename(temp_path, state_path) != 0) {
         (void)unlink(temp_path);
     }
 }
@@ -2511,7 +2557,13 @@ static void state_load(Daemon *d)
         return;
     }
     g_saved_window_count = 0;
-    FILE *fp = fopen(STATE_PATH, "r");
+    char state_path[PATH_MAX];
+    resolve_state_path(state_path, sizeof(state_path), false);
+    FILE *fp = fopen(state_path, "r");
+    if (fp == NULL && errno == ENOENT &&
+        strcmp(state_path, LEGACY_STATE_PATH) != 0) {
+        fp = fopen(LEGACY_STATE_PATH, "r");
+    }
     if (fp == NULL) {
         return;
     }

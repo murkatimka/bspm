@@ -1690,6 +1690,27 @@ static SavedWindow *find_saved_window(pid_t pid, const char *title)
     return fallback;
 }
 
+typedef struct {
+    size_t list_index;
+    size_t saved_index;
+    bool has_saved;
+    bool eligible;
+    char title[256];
+} RestoreOrderEntry;
+
+static int compare_restore_order(const void *a, const void *b)
+{
+    const RestoreOrderEntry *ea = (const RestoreOrderEntry *)a;
+    const RestoreOrderEntry *eb = (const RestoreOrderEntry *)b;
+    if (ea->saved_index != eb->saved_index) {
+        return ea->saved_index < eb->saved_index ? -1 : 1;
+    }
+    if (ea->list_index != eb->list_index) {
+        return ea->list_index < eb->list_index ? -1 : 1;
+    }
+    return 0;
+}
+
 static AxWindow *ax_window_list_find(AxWindowList *list, uint32_t window_id)
 {
     if (list == NULL) {
@@ -1856,8 +1877,74 @@ static bool sync_windows(Daemon *daemon, bool initial)
     }
 
     uint32_t last_added_id = 0;
+    RestoreOrderEntry *restore_order = NULL;
+    size_t restore_count = 0;
     if (list_ok) {
-        for (size_t i = 0; i < list.count; i++) {
+        if (daemon->restoring_state && list.count > 0) {
+            restore_order = calloc(list.count, sizeof(*restore_order));
+            if (restore_order != NULL) {
+                restore_count = list.count;
+                for (size_t k = 0; k < list.count; k++) {
+                    restore_order[k].list_index = k;
+                    restore_order[k].saved_index = SIZE_MAX;
+                    restore_order[k].has_saved = false;
+                    restore_order[k].eligible = false;
+                    restore_order[k].title[0] = '\0';
+                    uint32_t wid = list.windows[k].window_id;
+                    if (find_node_anywhere(daemon, wid, NULL) != NULL ||
+                        find_node_by_ax_element(daemon, list.windows[k].element,
+                                                NULL) != NULL ||
+                        ignored_cache_contains(daemon, wid)) {
+                        continue;
+                    }
+                    restore_order[k].eligible = true;
+                    (void)ax_get_window_title(list.windows[k].element,
+                                              restore_order[k].title,
+                                              sizeof(restore_order[k].title));
+                }
+                /* Pass 1: exact (pid, title) match so renamed windows do not steal slots. */
+                for (size_t k = 0; k < restore_count; k++) {
+                    if (!restore_order[k].eligible) {
+                        continue;
+                    }
+                    pid_t pid = list.windows[restore_order[k].list_index].pid;
+                    for (size_t s = 0; s < g_saved_window_count; s++) {
+                        SavedWindow *saved = &g_saved_windows[s];
+                        if (!saved->used && saved->pid == pid &&
+                            strcmp(saved->title, restore_order[k].title) == 0) {
+                            saved->used = true;
+                            restore_order[k].saved_index = s;
+                            restore_order[k].has_saved = true;
+                            break;
+                        }
+                    }
+                }
+                /* Pass 2: fallback match by pid. */
+                for (size_t k = 0; k < restore_count; k++) {
+                    if (!restore_order[k].eligible ||
+                        restore_order[k].has_saved) {
+                        continue;
+                    }
+                    pid_t pid = list.windows[restore_order[k].list_index].pid;
+                    for (size_t s = 0; s < g_saved_window_count; s++) {
+                        SavedWindow *saved = &g_saved_windows[s];
+                        if (!saved->used && saved->pid == pid) {
+                            saved->used = true;
+                            restore_order[k].saved_index = s;
+                            restore_order[k].has_saved = true;
+                            break;
+                        }
+                    }
+                }
+                qsort(restore_order, restore_count, sizeof(*restore_order),
+                      compare_restore_order);
+            }
+        }
+        size_t iter_count = restore_order != NULL ? restore_count : list.count;
+        for (size_t order_idx = 0; order_idx < iter_count; order_idx++) {
+            size_t i = restore_order != NULL
+                           ? restore_order[order_idx].list_index
+                           : order_idx;
             uint32_t window_id = list.windows[i].window_id;
             if (find_node_anywhere(daemon, window_id, NULL) != NULL) {
                 continue;
@@ -1921,12 +2008,18 @@ static bool sync_windows(Daemon *daemon, bool initial)
             double saved_weight = 1.0;
             TreeRect saved_frame = {0.0, 0.0, 0.0, 0.0};
             if (daemon->restoring_state) {
-                char window_title[256];
-                window_title[0] = '\0';
-                (void)ax_get_window_title(list.windows[i].element,
-                                          window_title, sizeof(window_title));
-                SavedWindow *saved =
-                    find_saved_window(list.windows[i].pid, window_title);
+                SavedWindow *saved = NULL;
+                if (restore_order != NULL) {
+                    if (restore_order[order_idx].has_saved) {
+                        saved = &g_saved_windows[restore_order[order_idx].saved_index];
+                    }
+                } else {
+                    char window_title[256];
+                    window_title[0] = '\0';
+                    (void)ax_get_window_title(list.windows[i].element,
+                                              window_title, sizeof(window_title));
+                    saved = find_saved_window(list.windows[i].pid, window_title);
+                }
                 if (saved != NULL) {
                     saved->used = true;
                     have_saved = true;
@@ -2022,6 +2115,7 @@ static bool sync_windows(Daemon *daemon, bool initial)
         }
     }
 
+    free(restore_order);
     ax_window_list_destroy(&list);
     daemon->syncing = false;
 
@@ -2357,35 +2451,43 @@ static void state_save(Daemon *d)
         ok = false;
     }
 
-    for (size_t i = 0;
-         ok && i < d->tracked_count && i < MAX_TRACKED; i++) {
-        const TrackedWindow *tracked = &d->tracked[i];
-        int desktop_index = -1;
-        Node *node = find_node_anywhere(d, tracked->window_id,
-                                        &desktop_index);
-        if (node == NULL || desktop_index < 0) {
-            continue;
+    for (int desktop_index = 0; ok && desktop_index < DESKTOP_COUNT;
+         desktop_index++) {
+        WindowIdList leaves;
+        leaves.items = NULL;
+        leaves.count = 0;
+        leaves.capacity = 0;
+        collect_leaf_ids_walk(d->desktops[desktop_index].tree.root, &leaves);
+        for (size_t i = 0; ok && i < leaves.count; i++) {
+            uint32_t window_id = leaves.items[i];
+            const TrackedWindow *tracked = tracked_get(d, window_id);
+            Node *node = tree_find_window(&d->desktops[desktop_index].tree,
+                                          window_id);
+            if (tracked == NULL || node == NULL) {
+                continue;
+            }
+            char title[256];
+            title[0] = '\0';
+            if (node->ax_ref != NULL) {
+                (void)ax_get_window_title((AXUIElementRef)node->ax_ref,
+                                          title, sizeof(title));
+            }
+            char clean_title[256];
+            sanitize_title(title, clean_title, sizeof(clean_title));
+            double weight =
+                node->stack_weight > 0.0 ? node->stack_weight : 1.0;
+            if (fprintf(fp,
+                        "win %d %d %d %.6f %d %.1f %.1f %.1f %.1f %s\n",
+                        (int)tracked->pid, desktop_index + 1,
+                        node->floating ? 1 : 0, weight,
+                        tracked->has_saved_frame ? 1 : 0,
+                        tracked->saved_frame.x, tracked->saved_frame.y,
+                        tracked->saved_frame.width,
+                        tracked->saved_frame.height, clean_title) < 0) {
+                ok = false;
+            }
         }
-        char title[256];
-        title[0] = '\0';
-        if (node->ax_ref != NULL) {
-            (void)ax_get_window_title((AXUIElementRef)node->ax_ref,
-                                      title, sizeof(title));
-        }
-        char clean_title[256];
-        sanitize_title(title, clean_title, sizeof(clean_title));
-        double weight =
-            node->stack_weight > 0.0 ? node->stack_weight : 1.0;
-        if (fprintf(fp,
-                    "win %d %d %d %.6f %d %.1f %.1f %.1f %.1f %s\n",
-                    (int)tracked->pid, desktop_index + 1,
-                    node->floating ? 1 : 0, weight,
-                    tracked->has_saved_frame ? 1 : 0,
-                    tracked->saved_frame.x, tracked->saved_frame.y,
-                    tracked->saved_frame.width,
-                    tracked->saved_frame.height, clean_title) < 0) {
-            ok = false;
-        }
+        free(leaves.items);
     }
 
     if (ok && fflush(fp) != 0) {
@@ -4123,6 +4225,7 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                 }
                 desktop->focused_window_id = focus_id;
                 update_active_desktop(daemon);
+                state_save(daemon);
                 Node *new_focus = tree_find_window(&desktop->tree, focus_id);
                 if (new_focus != NULL && new_focus->ax_ref != NULL) {
                     focus_window(daemon, (AXUIElementRef)new_focus->ax_ref);
@@ -4321,6 +4424,7 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                 return;
             }
             update_active_desktop(daemon);
+            state_save(daemon);
             snprintf(response, response_size, "ok\n");
             return;
         }
@@ -4346,6 +4450,7 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                 return;
             }
             update_active_desktop(daemon);
+            state_save(daemon);
             snprintf(response, response_size, "ok\n");
             return;
         }

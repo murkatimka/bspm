@@ -3,6 +3,7 @@ CFLAGS := -std=c17 -O3 -Wall -Wextra
 OBJCFLAGS := -fobjc-arc -O3 -Wall -Wextra
 FRAMEWORKS := -framework ApplicationServices -framework CoreFoundation -framework CoreGraphics
 BAR_FRAMEWORKS := -framework AppKit
+CODESIGN_IDENTITY ?= bspm-codesign
 
 .PHONY: all test clean
 
@@ -10,6 +11,11 @@ all: bspm bspc bspm-bar
 
 bspm: bspm.o tree.o ax.o
 	$(CC) $(CFLAGS) $^ -o $@ $(FRAMEWORKS)
+	@if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"$(CODESIGN_IDENTITY)"'; then \
+		codesign --force --sign "$(CODESIGN_IDENTITY)" --identifier "com.local.bspm" $@; \
+	else \
+		echo "Note: codesign identity '$(CODESIGN_IDENTITY)' not found; skipping signing."; \
+	fi
 
 bspc: bspc.o
 	$(CC) $(CFLAGS) $^ -o $@

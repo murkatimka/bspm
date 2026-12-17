@@ -53,6 +53,18 @@
 #define WARNING_PASSIVE_INTERVAL_SEC 2.0
 #define DESKTOP_SWITCH_COALESCE_SEC 0.040
 #define DESKTOP_SWITCH_COOLDOWN_SEC 0.060
+#define SCRATCHPAD_SLOTS 9
+#define DISPLAY_RECONFIG_DEBOUNCE_SEC 0.250
+#define FFM_POLL_INTERVAL_SEC 0.080
+
+typedef struct {
+    uint32_t window_id;
+    pid_t pid;
+    AXUIElementRef ax_ref;
+    bool visible;
+    bool has_frame;
+    TreeRect frame;
+} ScratchpadSlot;
 
 typedef enum {
     RULE_STATE_NONE = 0,
@@ -71,6 +83,11 @@ typedef struct {
 typedef struct {
     Tree tree;
     uint32_t focused_window_id;
+    uint32_t last_focused_window_id;
+    uint32_t fullscreen_window_id;
+    bool has_preselect;
+    Direction preselect_dir;
+    uint32_t preselect_window_id;
 } Desktop;
 
 typedef struct {
@@ -114,6 +131,7 @@ static size_t g_saved_window_count = 0;
 typedef struct Daemon {
     Desktop desktops[DESKTOP_COUNT];
     int active_desktop;
+    int last_desktop;
     int applied_desktop;
     bool switch_pending;
     CFAbsoluteTime last_apply_time;
@@ -122,6 +140,18 @@ typedef struct Daemon {
     TreeRect screen_rect;
     double screen_max_x;
     double screen_max_y;
+    bool main_display_is_builtin;
+    double top_padding_default;
+    bool has_top_padding_builtin;
+    double top_padding_builtin;
+    bool has_top_padding_external;
+    double top_padding_external;
+    CFRunLoopTimerRef display_reconfig_timer;
+    bool focus_follows_mouse;
+    CFRunLoopTimerRef ffm_timer;
+    bool ffm_has_last_pos;
+    double ffm_last_x;
+    double ffm_last_y;
     double config_split_ratio;
     TreeLayoutMode layout_mode;
     double master_ratio;
@@ -175,6 +205,8 @@ typedef struct Daemon {
     bool syncing;
     bool is_applying_layout;
 
+    ScratchpadSlot scratchpads[SCRATCHPAD_SLOTS];
+
     int subscribers[8];
     char last_status[128];
 } Daemon;
@@ -203,6 +235,22 @@ static void state_save(Daemon *d);
 static void state_load(Daemon *d);
 static void cancel_resize_timer(Daemon *d);
 static void cancel_move_timer(Daemon *d);
+static void load_default_rules(Daemon *daemon);
+static void schedule_bspmrc_launch(Daemon *d);
+static bool bspmrc_is_executable(void);
+static int scratchpad_find_by_window_id(const Daemon *daemon, uint32_t window_id);
+static int scratchpad_find_by_ax(const Daemon *daemon, AXUIElementRef element);
+static void scratchpad_clear_slot(Daemon *daemon, int slot);
+static bool scratchpad_park_slot(Daemon *daemon, int slot);
+static bool scratchpad_show_slot(Daemon *daemon, int slot);
+static void scratchpad_on_display_reconfig(Daemon *daemon);
+static void scratchpad_restore_all_visible(Daemon *daemon);
+static double effective_top_padding(const Daemon *daemon);
+static void apply_effective_top_padding(Daemon *daemon);
+static void cancel_display_reconfig_timer(Daemon *daemon);
+static void schedule_display_reconfig(Daemon *daemon);
+static void cancel_ffm_timer(Daemon *daemon);
+static void sync_ffm_timer(Daemon *daemon);
 static void handle_window_resized(Daemon *daemon, AXUIElementRef element);
 static void handle_window_moved(Daemon *daemon, AXUIElementRef element);
 static void ensure_active_focus_after_change(Daemon *daemon,
@@ -436,6 +484,18 @@ static Node *desktop_insert_target(Desktop *desktop)
     return first_leaf(desktop->tree.root);
 }
 
+static void desktop_set_focus(Desktop *desktop, uint32_t window_id)
+{
+    if (desktop == NULL) {
+        return;
+    }
+    if (desktop->focused_window_id != 0 &&
+        desktop->focused_window_id != window_id) {
+        desktop->last_focused_window_id = desktop->focused_window_id;
+    }
+    desktop->focused_window_id = window_id;
+}
+
 static Node *desktop_focused_node(Desktop *desktop)
 {
     if (desktop->focused_window_id != 0) {
@@ -445,13 +505,43 @@ static Node *desktop_focused_node(Desktop *desktop)
         }
     }
     Node *fallback = tree_biggest(&desktop->tree);
-    desktop->focused_window_id = fallback != NULL ? fallback->window_id : 0;
+    desktop_set_focus(desktop, fallback != NULL ? fallback->window_id : 0);
     return fallback;
+}
+
+static double effective_top_padding(const Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return DEFAULT_TOP_PADDING;
+    }
+    if (daemon->main_display_is_builtin && daemon->has_top_padding_builtin) {
+        return daemon->top_padding_builtin;
+    }
+    if (!daemon->main_display_is_builtin && daemon->has_top_padding_external) {
+        return daemon->top_padding_external;
+    }
+    return daemon->top_padding_default;
+}
+
+static void apply_effective_top_padding(Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return;
+    }
+    double pad = effective_top_padding(daemon);
+    if (pad < 0.0) {
+        pad = 0.0;
+    }
+    for (int i = 0; i < DESKTOP_COUNT; i++) {
+        daemon->desktops[i].tree.top_padding = pad;
+    }
 }
 
 static void update_screen_bounds(Daemon *daemon)
 {
-    CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+    CGDirectDisplayID main_id = CGMainDisplayID();
+    CGRect bounds = CGDisplayBounds(main_id);
+    daemon->main_display_is_builtin = CGDisplayIsBuiltin(main_id) != 0;
     daemon->screen_rect.x = bounds.origin.x;
     daemon->screen_rect.y = bounds.origin.y;
     daemon->screen_rect.width = bounds.size.width;
@@ -777,7 +867,31 @@ static Node *insert_window(Daemon *daemon, Desktop *desktop, Node *target,
     capture_floating(&desktop->tree, &snapshot);
 
     void *retained = (void *)CFRetain(element);
-    Node *leaf = tree_insert(&desktop->tree, target, window_id, retained);
+    bool used_preselect = false;
+    Direction pre_dir = DIR_EAST;
+    if (!floating && desktop->has_preselect) {
+        Node *pre_target = target;
+        if (desktop->preselect_window_id != 0) {
+            Node *found_pre = tree_find_window(&desktop->tree,
+                                               desktop->preselect_window_id);
+            if (found_pre != NULL && node_is_leaf(found_pre) &&
+                !found_pre->floating) {
+                pre_target = found_pre;
+            }
+        }
+        if (pre_target != NULL && node_is_leaf(pre_target)) {
+            target = pre_target;
+            used_preselect = true;
+            pre_dir = desktop->preselect_dir;
+        }
+        desktop->has_preselect = false;
+        desktop->preselect_window_id = 0;
+    }
+
+    Node *leaf = used_preselect
+                     ? tree_insert_dir(&desktop->tree, target, window_id,
+                                       retained, pre_dir)
+                     : tree_insert(&desktop->tree, target, window_id, retained);
     if (leaf == NULL) {
         CFRelease(retained);
         snapshot_free(&snapshot);
@@ -785,7 +899,17 @@ static Node *insert_window(Daemon *daemon, Desktop *desktop, Node *target,
     }
 
     if (target != NULL && target->split_type != SPLIT_NONE) {
-        target->split_ratio = daemon->config_split_ratio;
+        double ratio = daemon->config_split_ratio;
+        if (used_preselect && (pre_dir == DIR_WEST || pre_dir == DIR_NORTH)) {
+            ratio = 1.0 - ratio;
+            if (ratio < TREE_MIN_RATIO) {
+                ratio = TREE_MIN_RATIO;
+            }
+            if (ratio > TREE_MAX_RATIO) {
+                ratio = TREE_MAX_RATIO;
+            }
+        }
+        target->split_ratio = ratio;
     }
     leaf->floating = floating;
     layout_tree_for_daemon(daemon, &desktop->tree);
@@ -818,9 +942,29 @@ static void remove_window_node(Daemon *daemon, int desktop_index, Node *node)
     restore_floating(&desktop->tree, &snapshot);
     snapshot_free(&snapshot);
 
+    if (desktop->fullscreen_window_id == window_id) {
+        desktop->fullscreen_window_id = 0;
+    }
+    if (desktop->preselect_window_id == window_id) {
+        desktop->has_preselect = false;
+        desktop->preselect_window_id = 0;
+    }
+    if (desktop->last_focused_window_id == window_id) {
+        desktop->last_focused_window_id = 0;
+    }
     if (was_focused) {
-        Node *next = tree_biggest(&desktop->tree);
+        Node *next = NULL;
+        if (desktop->last_focused_window_id != 0) {
+            next = tree_find_window(&desktop->tree,
+                                    desktop->last_focused_window_id);
+        }
+        if (next == NULL) {
+            next = tree_biggest(&desktop->tree);
+        }
         desktop->focused_window_id = next != NULL ? next->window_id : 0;
+        if (desktop->focused_window_id == desktop->last_focused_window_id) {
+            desktop->last_focused_window_id = 0;
+        }
     }
     broadcast_status(daemon);
     state_save(daemon);
@@ -927,18 +1071,35 @@ static void focus_window(Daemon *daemon, AXUIElementRef element)
     daemon->ignore_layout_events_until = CFAbsoluteTimeGetCurrent() + LAYOUT_EVENT_COOLDOWN_SEC;
 }
 
-static bool apply_visible_walk(Daemon *daemon, Node *node)
+static bool apply_visible_walk(Daemon *daemon, Node *node,
+                               uint32_t fs_window_id, TreeRect fs_rect)
 {
     if (node == NULL) {
         return true;
     }
     if (!node_is_leaf(node)) {
-        bool first_ok = apply_visible_walk(daemon, node->first_child);
-        bool second_ok = apply_visible_walk(daemon, node->second_child);
+        bool first_ok = apply_visible_walk(daemon, node->first_child,
+                                           fs_window_id, fs_rect);
+        bool second_ok = apply_visible_walk(daemon, node->second_child,
+                                            fs_window_id, fs_rect);
         return first_ok && second_ok;
     }
     node->hidden = false;
     TrackedWindow *tracked = tracked_get(daemon, node->window_id);
+    if (fs_window_id != 0 && node->window_id == fs_window_id) {
+        if (tracked != NULL) {
+            tracked->is_hidden = false;
+        }
+        if (node->ax_ref == NULL) {
+            return false;
+        }
+        if (ax_window_is_minimized((AXUIElementRef)node->ax_ref)) {
+            return true;
+        }
+        return ax_move_resize((AXUIElementRef)node->ax_ref,
+                              CGRectMake(fs_rect.x, fs_rect.y,
+                                         fs_rect.width, fs_rect.height));
+    }
     if (node->floating) {
         if (node->ax_ref == NULL) {
             if (tracked != NULL) {
@@ -1000,7 +1161,18 @@ static bool apply_desktop_frames(Daemon *daemon, int desktop_index, bool active)
     bool ok = true;
     if (active) {
         layout_tree_preserve(daemon, &desktop->tree);
-        ok = apply_visible_walk(daemon, desktop->tree.root);
+        uint32_t fs_id = desktop->fullscreen_window_id;
+        if (fs_id != 0 && tree_find_window(&desktop->tree, fs_id) == NULL) {
+            desktop->fullscreen_window_id = 0;
+            fs_id = 0;
+        }
+        TreeRect fs_rect = desktop->tree.bounds;
+        double pad = desktop->tree.top_padding > 0.0
+                         ? desktop->tree.top_padding
+                         : 0.0;
+        fs_rect.y += pad;
+        fs_rect.height = fs_rect.height > pad ? fs_rect.height - pad : 0.0;
+        ok = apply_visible_walk(daemon, desktop->tree.root, fs_id, fs_rect);
     } else {
         ok = apply_hidden_walk(daemon, desktop->tree.root);
     }
@@ -1368,7 +1540,7 @@ static void pending_focus_desktop_timer_cb(CFRunLoopTimerRef timer, void *info)
         ensure_active_focus_after_change(d, window_id);
         return;
     }
-    d->desktops[desktop_index].focused_window_id = window_id;
+    desktop_set_focus(&d->desktops[desktop_index], window_id);
     if (desktop_index != d->active_desktop) {
         switch_desktop(d, desktop_index);
     }
@@ -1585,8 +1757,8 @@ static void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
             event_pid, &valid_same_pid, &any_same_pid);
         if (!any_same_pid) {
             cancel_pending_focus_desktop_timer(daemon);
-            daemon->desktops[found_desktop].focused_window_id =
-                found->window_id;
+            desktop_set_focus(&daemon->desktops[found_desktop],
+                              found->window_id);
             if (other_desktop) {
                 switch_desktop(daemon, found_desktop);
             }
@@ -1599,8 +1771,8 @@ static void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
         }
         if (!schedule_pending_focus_desktop_timer(
                 daemon, found->window_id, found_desktop, event_pid, now)) {
-            daemon->desktops[found_desktop].focused_window_id =
-                found->window_id;
+            desktop_set_focus(&daemon->desktops[found_desktop],
+                              found->window_id);
             if (other_desktop) {
                 switch_desktop(daemon, found_desktop);
             }
@@ -1609,7 +1781,7 @@ static void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
     }
 
     cancel_pending_focus_desktop_timer(daemon);
-    daemon->desktops[found_desktop].focused_window_id = found->window_id;
+    desktop_set_focus(&daemon->desktops[found_desktop], found->window_id);
     if (other_desktop) {
         switch_desktop(daemon, found_desktop);
     }
@@ -1981,6 +2153,46 @@ static bool sync_windows(Daemon *daemon, bool initial)
         collect_leaf_ids_walk(daemon->desktops[i].tree.root, &existing);
     }
 
+    for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
+        ScratchpadSlot *sp = &daemon->scratchpads[s];
+        if (sp->window_id == 0) {
+            continue;
+        }
+        AXUIElementRef ax_ref = sp->ax_ref;
+        bool valid = ax_ref != NULL && ax_is_window_valid(ax_ref);
+        bool minimized = ax_ref != NULL && ax_window_is_minimized(ax_ref);
+        bool fullscreen = ax_ref != NULL && ax_window_is_fullscreen(ax_ref);
+        bool in_live = live_ids_contains(live_ids, live_count, sp->window_id);
+        AxWindow *match = list_ok ? ax_window_list_find(&list, sp->window_id)
+                                  : NULL;
+        if (match != NULL && match->element != NULL &&
+            (ax_ref == NULL || !valid || !CFEqual(ax_ref, match->element))) {
+            if (ax_is_window_valid(match->element)) {
+                if (sp->ax_ref != NULL) {
+                    CFRelease(sp->ax_ref);
+                }
+                sp->ax_ref = (AXUIElementRef)CFRetain(match->element);
+                sp->pid = match->pid;
+                ax_ref = sp->ax_ref;
+                valid = true;
+                minimized = ax_window_is_minimized(ax_ref);
+                fullscreen = ax_window_is_fullscreen(ax_ref);
+            }
+        }
+        bool remove_sp = false;
+        if (minimized || !valid) {
+            remove_sp = true;
+        } else {
+            bool alive = ax_window_is_alive(ax_ref);
+            if (fullscreen || (!in_live && !alive)) {
+                remove_sp = true;
+            }
+        }
+        if (remove_sp) {
+            scratchpad_clear_slot(daemon, s);
+        }
+    }
+
     for (size_t i = 0; i < existing.count; i++) {
         uint32_t window_id = existing.items[i];
         int desktop_index = -1;
@@ -2071,6 +2283,8 @@ static bool sync_windows(Daemon *daemon, bool initial)
                     if (find_node_anywhere(daemon, wid, NULL) != NULL ||
                         find_node_by_ax_element(daemon, list.windows[k].element,
                                                 NULL) != NULL ||
+                        scratchpad_find_by_window_id(daemon, wid) >= 0 ||
+                        scratchpad_find_by_ax(daemon, list.windows[k].element) >= 0 ||
                         ignored_cache_contains(daemon, wid)) {
                         continue;
                     }
@@ -2173,6 +2387,10 @@ static bool sync_windows(Daemon *daemon, bool initial)
             }
             if (find_node_by_ax_element(daemon, list.windows[i].element,
                                         NULL) != NULL) {
+                continue;
+            }
+            if (scratchpad_find_by_window_id(daemon, window_id) >= 0 ||
+                scratchpad_find_by_ax(daemon, list.windows[i].element) >= 0) {
                 continue;
             }
             if (ignored_cache_contains(daemon, window_id)) {
@@ -2329,7 +2547,7 @@ static bool sync_windows(Daemon *daemon, bool initial)
                     tracked->is_hidden = false;
                 }
             }
-            desktop->focused_window_id = window_id;
+            desktop_set_focus(desktop, window_id);
             if (target_index != daemon->active_desktop) {
                 if (!move_node_hidden(daemon, leaf)) {
                     need_retry = true;
@@ -2435,6 +2653,21 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
         int desktop_index = -1;
         Node *node = find_node_by_ax_element(daemon, element, &desktop_index);
         if (node == NULL) {
+            int sp_slot = scratchpad_find_by_ax(daemon, element);
+            if (sp_slot >= 0) {
+                bool was_visible = daemon->scratchpads[sp_slot].visible;
+                uint32_t sp_wid = daemon->scratchpads[sp_slot].window_id;
+                pid_t sp_pid = daemon->scratchpads[sp_slot].pid > 0
+                                   ? daemon->scratchpads[sp_slot].pid
+                                   : destroyed_pid;
+                scratchpad_clear_slot(daemon, sp_slot);
+                record_window_destroyed(daemon, sp_pid);
+                cancel_pending_focus_for_destroy(daemon, sp_pid, sp_wid);
+                if (was_visible) {
+                    ensure_active_focus_after_change(daemon, sp_wid);
+                }
+                return;
+            }
             record_window_destroyed(daemon, destroyed_pid);
             cancel_pending_focus_for_destroy(daemon, destroyed_pid, 0);
             (void)sync_windows(daemon, false);
@@ -2780,6 +3013,21 @@ static void state_save(Daemon *d)
                 d->park_cfg.display_index) < 0) {
         ok = false;
     }
+    if (ok && fprintf(fp, "top_padding %.1f\n", d->top_padding_default) < 0) {
+        ok = false;
+    }
+    if (ok && d->has_top_padding_builtin &&
+        fprintf(fp, "top_padding_builtin %.1f\n", d->top_padding_builtin) < 0) {
+        ok = false;
+    }
+    if (ok && d->has_top_padding_external &&
+        fprintf(fp, "top_padding_external %.1f\n", d->top_padding_external) < 0) {
+        ok = false;
+    }
+    if (ok && fprintf(fp, "focus_follows_mouse %d\n",
+                      d->focus_follows_mouse ? 1 : 0) < 0) {
+        ok = false;
+    }
 
     for (int desktop_index = 0; ok && desktop_index < DESKTOP_COUNT;
          desktop_index++) {
@@ -2912,6 +3160,32 @@ static void state_load(Daemon *d)
             if (parse_park_display_arg(line + 13, &display)) {
                 d->park_cfg.display_index = display;
             }
+        } else if (strncmp(line, "top_padding ", 12) == 0) {
+            double pad = 0.0;
+            if (parse_double_arg(line + 12, &pad) && pad >= 0.0) {
+                d->top_padding_default = pad;
+            }
+        } else if (strncmp(line, "top_padding_builtin ", 20) == 0) {
+            double pad = 0.0;
+            if (parse_double_arg(line + 20, &pad) && pad >= 0.0) {
+                d->top_padding_builtin = pad;
+                d->has_top_padding_builtin = true;
+            }
+        } else if (strncmp(line, "top_padding_external ", 21) == 0) {
+            double pad = 0.0;
+            if (parse_double_arg(line + 21, &pad) && pad >= 0.0) {
+                d->top_padding_external = pad;
+                d->has_top_padding_external = true;
+            }
+        } else if (strncmp(line, "focus_follows_mouse ", 20) == 0) {
+            if (strcmp(line + 20, "1") == 0 || strcmp(line + 20, "on") == 0 ||
+                strcmp(line + 20, "true") == 0) {
+                d->focus_follows_mouse = true;
+            } else if (strcmp(line + 20, "0") == 0 ||
+                       strcmp(line + 20, "off") == 0 ||
+                       strcmp(line + 20, "false") == 0) {
+                d->focus_follows_mouse = false;
+            }
         } else if (strncmp(line, "win ", 4) == 0) {
             if (g_saved_window_count >= MAX_TRACKED) {
                 continue;
@@ -2979,6 +3253,8 @@ static void state_load(Daemon *d)
         }
     }
     fclose(fp);
+    apply_effective_top_padding(d);
+    sync_ffm_timer(d);
     d->applied_desktop = d->active_desktop;
 }
 
@@ -2988,6 +3264,16 @@ static bool resolve_target_node(Daemon *daemon, Desktop *desktop, Node *current,
     if (strcmp(arg, "biggest") == 0) {
         *target = tree_biggest(&desktop->tree);
         return *target != NULL;
+    }
+    if (strcmp(arg, "last") == 0) {
+        if (desktop->last_focused_window_id == 0 ||
+            (current != NULL &&
+             desktop->last_focused_window_id == current->window_id)) {
+            return false;
+        }
+        *target = tree_find_window(&desktop->tree,
+                                   desktop->last_focused_window_id);
+        return *target != NULL && node_is_leaf(*target);
     }
     Direction direction;
     if (!parse_direction_arg(arg, &direction)) {
@@ -3000,6 +3286,7 @@ static bool resolve_target_node(Daemon *daemon, Desktop *desktop, Node *current,
 
 static void reconfigure_displays(Daemon *daemon)
 {
+    cancel_display_reconfig_timer(daemon);
     cancel_switch_timer(daemon);
     cancel_resize_timer(daemon);
     cancel_move_timer(daemon);
@@ -3007,7 +3294,9 @@ static void reconfigure_displays(Daemon *daemon)
     cancel_focus_guard_timers(daemon);
     daemon->retry_sync_attempts = 0;
     daemon->retry_needed = false;
+    daemon->ffm_has_last_pos = false;
     update_screen_bounds(daemon);
+    apply_effective_top_padding(daemon);
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         daemon->desktops[i].tree.bounds = daemon->screen_rect;
     }
@@ -3018,6 +3307,7 @@ static void reconfigure_displays(Daemon *daemon)
         }
     }
     apply_desktop_frames(daemon, daemon->active_desktop, true);
+    scratchpad_on_display_reconfig(daemon);
     ax_batch_end();
     daemon->applied_desktop = daemon->active_desktop;
     daemon->last_apply_time = CFAbsoluteTimeGetCurrent();
@@ -3134,6 +3424,7 @@ static void switch_desktop(Daemon *daemon, int target)
     if (target == daemon->active_desktop) {
         return;
     }
+    daemon->last_desktop = daemon->active_desktop;
     daemon->active_desktop = target;
     broadcast_status(daemon);
 
@@ -3197,6 +3488,14 @@ static bool repark_hidden_windows(Daemon *daemon)
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         if (!repark_hidden_walk(daemon, daemon->desktops[i].tree.root)) {
             ok = false;
+        }
+    }
+    for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
+        if (daemon->scratchpads[s].window_id != 0 &&
+            !daemon->scratchpads[s].visible) {
+            if (!scratchpad_park_slot(daemon, s)) {
+                ok = false;
+            }
         }
     }
     ax_batch_end();
@@ -3917,9 +4216,29 @@ static bool move_focused_to_desktop(Daemon *daemon, int target_index)
     restore_floating(&source->tree, &snapshot);
     snapshot_free(&snapshot);
 
+    if (source->fullscreen_window_id == window_id) {
+        source->fullscreen_window_id = 0;
+    }
+    if (source->preselect_window_id == window_id) {
+        source->has_preselect = false;
+        source->preselect_window_id = 0;
+    }
+    if (source->last_focused_window_id == window_id) {
+        source->last_focused_window_id = 0;
+    }
     if (source->focused_window_id == window_id) {
-        Node *next = tree_biggest(&source->tree);
+        Node *next = NULL;
+        if (source->last_focused_window_id != 0) {
+            next = tree_find_window(&source->tree,
+                                    source->last_focused_window_id);
+        }
+        if (next == NULL) {
+            next = tree_biggest(&source->tree);
+        }
         source->focused_window_id = next != NULL ? next->window_id : 0;
+        if (source->focused_window_id == source->last_focused_window_id) {
+            source->last_focused_window_id = 0;
+        }
     }
 
     Desktop *target = &daemon->desktops[target_index];
@@ -3928,7 +4247,7 @@ static bool move_focused_to_desktop(Daemon *daemon, int target_index)
                                    (AXUIElementRef)ax_ref, floating, &floating_rect);
     CFRelease((AXUIElementRef)ax_ref);
     if (new_leaf != NULL) {
-        target->focused_window_id = window_id;
+        desktop_set_focus(target, window_id);
         move_node_hidden(daemon, new_leaf);
     }
 
@@ -4103,6 +4422,57 @@ static void mark_node_tiled(Daemon *daemon, Node *node)
     }
 }
 
+static void enter_node_fullscreen(Daemon *daemon, Desktop *desktop, Node *node)
+{
+    if (daemon == NULL || desktop == NULL || node == NULL) {
+        return;
+    }
+    if (desktop->fullscreen_window_id == node->window_id) {
+        return;
+    }
+    if (node->floating) {
+        TrackedWindow *tracked = tracked_get(daemon, node->window_id);
+        if (tracked != NULL && !tracked->is_hidden) {
+            double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+            if (node->ax_ref != NULL &&
+                ax_get_window_frame((AXUIElementRef)node->ax_ref,
+                                    &x, &y, &w, &h)) {
+                tracked->saved_frame = (TreeRect){x, y, w, h};
+                tracked->has_saved_frame = true;
+            } else if (!tracked->has_saved_frame) {
+                tracked->saved_frame = node->rect;
+                tracked->has_saved_frame = true;
+            }
+        }
+    }
+    desktop->fullscreen_window_id = node->window_id;
+}
+
+static void exit_desktop_fullscreen(Daemon *daemon, Desktop *desktop)
+{
+    if (daemon == NULL || desktop == NULL ||
+        desktop->fullscreen_window_id == 0) {
+        return;
+    }
+    uint32_t fs_id = desktop->fullscreen_window_id;
+    desktop->fullscreen_window_id = 0;
+    Node *fs_node = tree_find_window(&desktop->tree, fs_id);
+    if (fs_node != NULL && fs_node->floating && fs_node->ax_ref != NULL) {
+        TrackedWindow *tracked = tracked_get(daemon, fs_id);
+        if (tracked != NULL && tracked->has_saved_frame &&
+            !tracked->is_hidden &&
+            !ax_window_is_minimized((AXUIElementRef)fs_node->ax_ref)) {
+            TreeRect r = tracked->saved_frame;
+            bool previous = daemon->is_applying_layout;
+            daemon->is_applying_layout = true;
+            (void)ax_move_resize((AXUIElementRef)fs_node->ax_ref,
+                                 CGRectMake(r.x, r.y, r.width, r.height));
+            daemon->is_applying_layout = previous;
+            fs_node->rect = r;
+        }
+    }
+}
+
 static bool move_existing_node_to_desktop(Daemon *daemon, int source_index,
                                           Node *node, int target_index)
 {
@@ -4136,9 +4506,29 @@ static bool move_existing_node_to_desktop(Daemon *daemon, int source_index,
     restore_floating(&source->tree, &snapshot);
     snapshot_free(&snapshot);
 
+    if (source->fullscreen_window_id == window_id) {
+        source->fullscreen_window_id = 0;
+    }
+    if (source->preselect_window_id == window_id) {
+        source->has_preselect = false;
+        source->preselect_window_id = 0;
+    }
+    if (source->last_focused_window_id == window_id) {
+        source->last_focused_window_id = 0;
+    }
     if (source->focused_window_id == window_id) {
-        Node *next = tree_biggest(&source->tree);
+        Node *next = NULL;
+        if (source->last_focused_window_id != 0) {
+            next = tree_find_window(&source->tree,
+                                    source->last_focused_window_id);
+        }
+        if (next == NULL) {
+            next = tree_biggest(&source->tree);
+        }
         source->focused_window_id = next != NULL ? next->window_id : 0;
+        if (source->focused_window_id == source->last_focused_window_id) {
+            source->last_focused_window_id = 0;
+        }
     }
 
     bool target_has_focus = target->focused_window_id != 0 &&
@@ -4153,7 +4543,7 @@ static bool move_existing_node_to_desktop(Daemon *daemon, int source_index,
         return false;
     }
     if (!target_has_focus) {
-        target->focused_window_id = window_id;
+        desktop_set_focus(target, window_id);
     }
     if (target_index != daemon->active_desktop) {
         move_node_hidden(daemon, new_leaf);
@@ -4220,7 +4610,7 @@ static void ensure_active_focus_after_change(Daemon *daemon,
     if (candidate == NULL || candidate->ax_ref == NULL) {
         return;
     }
-    desktop->focused_window_id = candidate->window_id;
+    desktop_set_focus(desktop, candidate->window_id);
     focus_window(daemon, (AXUIElementRef)candidate->ax_ref);
 }
 
@@ -4381,6 +4771,364 @@ static bool reapply_rules_to_existing_windows(Daemon *daemon)
     }
     free(all.items);
     return affected_active;
+}
+
+static bool parse_scratchpad_slot(const char *arg, int *out_slot)
+{
+    if (arg == NULL || out_slot == NULL || arg[0] == '\0' || arg[1] != '\0') {
+        return false;
+    }
+    if (arg[0] < '1' || arg[0] > '9') {
+        return false;
+    }
+    *out_slot = arg[0] - '1';
+    return true;
+}
+
+static int scratchpad_find_by_window_id(const Daemon *daemon, uint32_t window_id)
+{
+    if (daemon == NULL || window_id == 0) {
+        return -1;
+    }
+    for (int i = 0; i < SCRATCHPAD_SLOTS; i++) {
+        if (daemon->scratchpads[i].window_id == window_id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int scratchpad_find_by_ax(const Daemon *daemon, AXUIElementRef element)
+{
+    if (daemon == NULL || element == NULL) {
+        return -1;
+    }
+    for (int i = 0; i < SCRATCHPAD_SLOTS; i++) {
+        if (daemon->scratchpads[i].ax_ref != NULL &&
+            CFEqual(daemon->scratchpads[i].ax_ref, element)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void scratchpad_clear_slot(Daemon *daemon, int slot)
+{
+    if (daemon == NULL || slot < 0 || slot >= SCRATCHPAD_SLOTS) {
+        return;
+    }
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    if (sp->ax_ref != NULL) {
+        CFRelease(sp->ax_ref);
+        sp->ax_ref = NULL;
+    }
+    sp->window_id = 0;
+    sp->pid = 0;
+    sp->visible = false;
+    sp->has_frame = false;
+    sp->frame = (TreeRect){0.0, 0.0, 0.0, 0.0};
+}
+
+static TreeRect scratchpad_compute_frame(Daemon *daemon, const ScratchpadSlot *sp)
+{
+    TreeRect bounds = daemon->screen_rect;
+    double pad = daemon->desktops[daemon->active_desktop].tree.top_padding;
+    if (pad < 0.0) {
+        pad = 0.0;
+    }
+    double usable_x = bounds.x;
+    double usable_y = bounds.y + pad;
+    double usable_w = bounds.width > 0.0 ? bounds.width : 1280.0;
+    double usable_h = bounds.height > pad ? bounds.height - pad : 720.0;
+
+    TreeRect r;
+    if (sp != NULL && sp->has_frame &&
+        sp->frame.width >= 200.0 && sp->frame.height >= 150.0) {
+        r = sp->frame;
+        if (r.width > usable_w) {
+            r.width = usable_w;
+        }
+        if (r.height > usable_h) {
+            r.height = usable_h;
+        }
+        if (r.x < usable_x || r.x + r.width > usable_x + usable_w ||
+            r.y < usable_y || r.y + r.height > usable_y + usable_h) {
+            r.x = usable_x + (usable_w - r.width) * 0.5;
+            r.y = usable_y + (usable_h - r.height) * 0.5;
+        }
+        return r;
+    }
+
+    r.width = usable_w * 0.70;
+    r.height = usable_h * 0.70;
+    if (r.width < 320.0) {
+        r.width = usable_w;
+    }
+    if (r.height < 240.0) {
+        r.height = usable_h;
+    }
+    r.x = usable_x + (usable_w - r.width) * 0.5;
+    r.y = usable_y + (usable_h - r.height) * 0.5;
+    return r;
+}
+
+static bool scratchpad_park_slot(Daemon *daemon, int slot)
+{
+    if (daemon == NULL || slot < 0 || slot >= SCRATCHPAD_SLOTS) {
+        return false;
+    }
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    if (sp->window_id == 0 || sp->ax_ref == NULL) {
+        return false;
+    }
+    if (sp->visible) {
+        double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+        if (ax_get_window_frame(sp->ax_ref, &x, &y, &w, &h) &&
+            !ax_is_point_in_park_zone(&daemon->park_cfg, x, y, 8.0) &&
+            w >= 200.0 && h >= 150.0) {
+            sp->frame = (TreeRect){x, y, w, h};
+            sp->has_frame = true;
+        }
+    }
+
+    double win_w = sp->has_frame ? sp->frame.width : 0.0;
+    double px = 0.0;
+    double py = 0.0;
+    (void)ax_get_park_point(&daemon->park_cfg, win_w, &px, &py);
+
+    bool ok = true;
+    if (!ax_window_is_minimized(sp->ax_ref)) {
+        bool previous = daemon->is_applying_layout;
+        daemon->is_applying_layout = true;
+        ok = ax_move_only(sp->ax_ref, px, py);
+        daemon->is_applying_layout = previous;
+    }
+    sp->visible = false;
+    TrackedWindow *tracked = tracked_get(daemon, sp->window_id);
+    if (tracked != NULL) {
+        tracked->is_hidden = ok;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    daemon->ignore_layout_events_until = now + LAYOUT_EVENT_COOLDOWN_SEC;
+    daemon->self_apply_guard_until = now + SELF_APPLY_GUARD_SEC;
+    return ok;
+}
+
+static bool scratchpad_show_slot(Daemon *daemon, int slot)
+{
+    if (daemon == NULL || slot < 0 || slot >= SCRATCHPAD_SLOTS) {
+        return false;
+    }
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    if (sp->window_id == 0 || sp->ax_ref == NULL) {
+        return false;
+    }
+    if (!ax_is_window_valid(sp->ax_ref)) {
+        scratchpad_clear_slot(daemon, slot);
+        return false;
+    }
+    TreeRect r = scratchpad_compute_frame(daemon, sp);
+    bool previous = daemon->is_applying_layout;
+    daemon->is_applying_layout = true;
+    bool ok = ax_move_resize(sp->ax_ref, CGRectMake(r.x, r.y, r.width, r.height));
+    daemon->is_applying_layout = previous;
+    if (!ok) {
+        return false;
+    }
+    sp->frame = r;
+    sp->has_frame = true;
+    sp->visible = true;
+    TrackedWindow *tracked = tracked_get(daemon, sp->window_id);
+    if (tracked != NULL) {
+        tracked->is_hidden = false;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    daemon->ignore_layout_events_until = now + LAYOUT_EVENT_COOLDOWN_SEC;
+    daemon->self_apply_guard_until = now + SELF_APPLY_GUARD_SEC;
+    focus_window(daemon, sp->ax_ref);
+    return true;
+}
+
+static bool scratchpad_unmark_slot(Daemon *daemon, int slot)
+{
+    if (daemon == NULL || slot < 0 || slot >= SCRATCHPAD_SLOTS) {
+        return false;
+    }
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    if (sp->window_id == 0 || sp->ax_ref == NULL) {
+        return false;
+    }
+    uint32_t window_id = sp->window_id;
+    AXUIElementRef ax_ref = sp->ax_ref;
+    sp->ax_ref = NULL;
+    sp->window_id = 0;
+    sp->pid = 0;
+    sp->visible = false;
+    sp->has_frame = false;
+    sp->frame = (TreeRect){0.0, 0.0, 0.0, 0.0};
+
+    Desktop *desktop = &daemon->desktops[daemon->active_desktop];
+    Node *insert_target = desktop_insert_target(desktop);
+    Node *leaf = insert_window(daemon, desktop, insert_target, window_id,
+                               ax_ref, false, NULL);
+    CFRelease(ax_ref);
+    if (leaf == NULL) {
+        return false;
+    }
+    TrackedWindow *tracked = tracked_get(daemon, window_id);
+    if (tracked != NULL) {
+        tracked->is_hidden = false;
+        tracked->has_saved_frame = false;
+    }
+    desktop_set_focus(desktop, window_id);
+    update_active_desktop(daemon);
+    if (leaf->ax_ref != NULL) {
+        focus_window(daemon, (AXUIElementRef)leaf->ax_ref);
+    }
+    broadcast_status(daemon);
+    state_save(daemon);
+    return true;
+}
+
+static bool scratchpad_mark_focused(Daemon *daemon, int slot)
+{
+    if (daemon == NULL || slot < 0 || slot >= SCRATCHPAD_SLOTS) {
+        return false;
+    }
+    Desktop *desktop = &daemon->desktops[daemon->active_desktop];
+    Node *focused = desktop_focused_node(desktop);
+    if (focused == NULL || focused->ax_ref == NULL) {
+        return false;
+    }
+
+    uint32_t window_id = focused->window_id;
+    AXUIElementRef ax_ref = (AXUIElementRef)focused->ax_ref;
+    pid_t pid = 0;
+    if (!tracked_get_pid(daemon, window_id, &pid)) {
+        if (AXUIElementGetPid(ax_ref, &pid) != kAXErrorSuccess) {
+            pid = 0;
+        }
+    }
+
+    if (daemon->scratchpads[slot].window_id != 0) {
+        (void)scratchpad_unmark_slot(daemon, slot);
+        focused = tree_find_window(&desktop->tree, window_id);
+        if (focused == NULL || focused->ax_ref == NULL) {
+            return false;
+        }
+        ax_ref = (AXUIElementRef)focused->ax_ref;
+    }
+
+    TreeRect saved = {0.0, 0.0, 0.0, 0.0};
+    bool has_saved = false;
+    double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+    if (ax_get_window_frame(ax_ref, &x, &y, &w, &h) &&
+        !ax_is_point_in_park_zone(&daemon->park_cfg, x, y, 8.0) &&
+        w >= 200.0 && h >= 150.0) {
+        saved = (TreeRect){x, y, w, h};
+        has_saved = true;
+    }
+
+    focused->ax_ref = NULL;
+    FloatSnapshot snapshot;
+    snapshot_init(&snapshot);
+    capture_floating(&desktop->tree, &snapshot);
+    (void)tree_remove(&desktop->tree, focused);
+    restore_floating(&desktop->tree, &snapshot);
+    snapshot_free(&snapshot);
+
+    if (desktop->fullscreen_window_id == window_id) {
+        desktop->fullscreen_window_id = 0;
+    }
+    if (desktop->preselect_window_id == window_id) {
+        desktop->has_preselect = false;
+        desktop->preselect_window_id = 0;
+    }
+    if (desktop->last_focused_window_id == window_id) {
+        desktop->last_focused_window_id = 0;
+    }
+    if (desktop->focused_window_id == window_id) {
+        Node *next = NULL;
+        if (desktop->last_focused_window_id != 0) {
+            next = tree_find_window(&desktop->tree,
+                                    desktop->last_focused_window_id);
+        }
+        if (next == NULL) {
+            next = tree_biggest(&desktop->tree);
+        }
+        desktop->focused_window_id = next != NULL ? next->window_id : 0;
+        if (desktop->focused_window_id == desktop->last_focused_window_id) {
+            desktop->last_focused_window_id = 0;
+        }
+    }
+
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    sp->window_id = window_id;
+    sp->pid = pid;
+    sp->ax_ref = ax_ref;
+    sp->visible = false;
+    sp->has_frame = has_saved;
+    sp->frame = saved;
+
+    (void)scratchpad_park_slot(daemon, slot);
+    update_active_desktop(daemon);
+    Node *next_focus = desktop_focused_node(desktop);
+    if (next_focus != NULL && next_focus->ax_ref != NULL &&
+        !ax_window_is_minimized((AXUIElementRef)next_focus->ax_ref)) {
+        focus_window(daemon, (AXUIElementRef)next_focus->ax_ref);
+    }
+    broadcast_status(daemon);
+    state_save(daemon);
+    return true;
+}
+
+static void scratchpad_on_display_reconfig(Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return;
+    }
+    for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
+        ScratchpadSlot *sp = &daemon->scratchpads[s];
+        if (sp->window_id == 0 || sp->ax_ref == NULL) {
+            continue;
+        }
+        if (sp->visible) {
+            TreeRect r = scratchpad_compute_frame(daemon, sp);
+            bool previous = daemon->is_applying_layout;
+            daemon->is_applying_layout = true;
+            if (ax_move_resize(sp->ax_ref,
+                               CGRectMake(r.x, r.y, r.width, r.height))) {
+                sp->frame = r;
+                sp->has_frame = true;
+            }
+            daemon->is_applying_layout = previous;
+        } else {
+            (void)scratchpad_park_slot(daemon, s);
+        }
+    }
+}
+
+static void scratchpad_restore_all_visible(Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return;
+    }
+    for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
+        ScratchpadSlot *sp = &daemon->scratchpads[s];
+        if (sp->window_id == 0 || sp->ax_ref == NULL || sp->visible) {
+            continue;
+        }
+        if (ax_window_is_minimized(sp->ax_ref)) {
+            continue;
+        }
+        TreeRect r = scratchpad_compute_frame(daemon, sp);
+        (void)ax_move_resize(sp->ax_ref, CGRectMake(r.x, r.y, r.width, r.height));
+        sp->visible = true;
+        TrackedWindow *tracked = tracked_get(daemon, sp->window_id);
+        if (tracked != NULL) {
+            tracked->is_hidden = false;
+        }
+    }
 }
 
 static void handle_command(Daemon *daemon, char *line, char *response, size_t response_size)
@@ -4571,7 +5319,14 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
     if (strcmp(argv[0], "desktop") == 0 && argc == 3 &&
         strcmp(argv[1], "-f") == 0) {
         int target = -1;
-        if (!parse_desktop_arg(argv[2], &target)) {
+        if (strcmp(argv[2], "last") == 0) {
+            if (daemon->last_desktop < 0 ||
+                daemon->last_desktop >= DESKTOP_COUNT) {
+                snprintf(response, response_size, "err: no last desktop\n");
+                return;
+            }
+            target = daemon->last_desktop;
+        } else if (!parse_desktop_arg(argv[2], &target)) {
             snprintf(response, response_size, "err: invalid desktop\n");
             return;
         }
@@ -4583,6 +5338,23 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
 
     if (strcmp(argv[0], "wm") == 0 && argc == 2 && strcmp(argv[1], "-r") == 0) {
         reconfigure_displays(daemon);
+        snprintf(response, response_size, "ok\n");
+        return;
+    }
+
+    if (strcmp(argv[0], "wm") == 0 && argc == 2 &&
+        (strcmp(argv[1], "--reload") == 0 || strcmp(argv[1], "-R") == 0)) {
+        if (!bspmrc_is_executable()) {
+            snprintf(response, response_size,
+                     "err: ~/.config/bspm/bspmrc not found or not executable\n");
+            return;
+        }
+        flush_pending_desktop_switch(daemon);
+        daemon->rule_count = 0;
+        load_default_rules(daemon);
+        ignored_cache_clear(daemon);
+        schedule_bspmrc_launch(daemon);
+        broadcast_warning(daemon, "Config reloaded");
         snprintf(response, response_size, "ok\n");
         return;
     }
@@ -4636,6 +5408,109 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
             snprintf(response, response_size, "ok\n");
             return;
         }
+        if (strcmp(argv[1], "focus_follows_mouse") == 0) {
+            if (argc == 2) {
+                snprintf(response, response_size, "%s\n",
+                         daemon->focus_follows_mouse ? "on" : "off");
+                return;
+            }
+            if (argc != 3) {
+                snprintf(response, response_size, "err: invalid value\n");
+                return;
+            }
+            bool next_val = daemon->focus_follows_mouse;
+            if (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "true") == 0 ||
+                strcmp(argv[2], "1") == 0) {
+                next_val = true;
+            } else if (strcmp(argv[2], "off") == 0 ||
+                       strcmp(argv[2], "false") == 0 ||
+                       strcmp(argv[2], "0") == 0) {
+                next_val = false;
+            } else if (strcmp(argv[2], "toggle") == 0) {
+                next_val = !daemon->focus_follows_mouse;
+            } else {
+                snprintf(response, response_size,
+                         "err: expected on|off|toggle\n");
+                return;
+            }
+            daemon->focus_follows_mouse = next_val;
+            sync_ffm_timer(daemon);
+            state_save(daemon);
+            snprintf(response, response_size, "ok\n");
+            return;
+        }
+        if (strcmp(argv[1], "top_padding") == 0) {
+            if (argc == 2) {
+                snprintf(response, response_size, "%.1f\n",
+                         effective_top_padding(daemon));
+                return;
+            }
+            if (argc != 3) {
+                snprintf(response, response_size, "err: invalid value\n");
+                return;
+            }
+            double pad = 0.0;
+            if (!parse_double_arg(argv[2], &pad) || pad < 0.0) {
+                snprintf(response, response_size, "err: negative padding\n");
+                return;
+            }
+            flush_pending_desktop_switch(daemon);
+            daemon->top_padding_default = pad;
+            apply_effective_top_padding(daemon);
+            update_active_desktop(daemon);
+            state_save(daemon);
+            snprintf(response, response_size, "ok\n");
+            return;
+        }
+        if (strcmp(argv[1], "top_padding_builtin") == 0 ||
+            strcmp(argv[1], "top_padding_external") == 0) {
+            bool is_builtin_key = strcmp(argv[1], "top_padding_builtin") == 0;
+            if (argc == 2) {
+                bool has_val = is_builtin_key
+                                   ? daemon->has_top_padding_builtin
+                                   : daemon->has_top_padding_external;
+                double val = is_builtin_key ? daemon->top_padding_builtin
+                                            : daemon->top_padding_external;
+                if (has_val) {
+                    snprintf(response, response_size, "%.1f\n", val);
+                } else {
+                    snprintf(response, response_size, "default (%.1f)\n",
+                             daemon->top_padding_default);
+                }
+                return;
+            }
+            if (argc != 3) {
+                snprintf(response, response_size, "err: invalid value\n");
+                return;
+            }
+            flush_pending_desktop_switch(daemon);
+            if (strcmp(argv[2], "default") == 0 ||
+                strcmp(argv[2], "reset") == 0) {
+                if (is_builtin_key) {
+                    daemon->has_top_padding_builtin = false;
+                } else {
+                    daemon->has_top_padding_external = false;
+                }
+            } else {
+                double pad = 0.0;
+                if (!parse_double_arg(argv[2], &pad) || pad < 0.0) {
+                    snprintf(response, response_size, "err: negative padding\n");
+                    return;
+                }
+                if (is_builtin_key) {
+                    daemon->top_padding_builtin = pad;
+                    daemon->has_top_padding_builtin = true;
+                } else {
+                    daemon->top_padding_external = pad;
+                    daemon->has_top_padding_external = true;
+                }
+            }
+            apply_effective_top_padding(daemon);
+            update_active_desktop(daemon);
+            state_save(daemon);
+            snprintf(response, response_size, "ok\n");
+            return;
+        }
         if (argc != 3) {
             snprintf(response, response_size, "err: invalid config\n");
             return;
@@ -4671,14 +5546,6 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
             }
             for (int i = 0; i < DESKTOP_COUNT; i++) {
                 daemon->desktops[i].tree.window_gap = value;
-            }
-        } else if (strcmp(argv[1], "top_padding") == 0) {
-            if (value < 0.0) {
-                snprintf(response, response_size, "err: negative padding\n");
-                return;
-            }
-            for (int i = 0; i < DESKTOP_COUNT; i++) {
-                daemon->desktops[i].tree.top_padding = value;
             }
         } else if (strcmp(argv[1], "split_ratio") == 0) {
             if (value <= 0.0) {
@@ -4727,6 +5594,89 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
         return;
     }
 
+    if (strcmp(argv[0], "scratchpad") == 0 && argc >= 2) {
+        if (argc == 2 && strcmp(argv[1], "list") == 0) {
+            size_t pos = 0;
+            bool any = false;
+            for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
+                if (daemon->scratchpads[s].window_id == 0) {
+                    continue;
+                }
+                any = true;
+                int n = snprintf(response + pos, response_size - pos,
+                                 "%d: %s (wid=%u)\n", s + 1,
+                                 daemon->scratchpads[s].visible ? "visible"
+                                                                : "hidden",
+                                 daemon->scratchpads[s].window_id);
+                if (n <= 0 || (size_t)n >= response_size - pos) {
+                    break;
+                }
+                pos += (size_t)n;
+            }
+            if (!any) {
+                snprintf(response, response_size, "none\n");
+            }
+            return;
+        }
+
+        int slot = 0;
+        if (argc == 3 && !parse_scratchpad_slot(argv[2], &slot)) {
+            snprintf(response, response_size, "err: invalid scratchpad slot (1..9)\n");
+            return;
+        }
+        if (argc > 3) {
+            snprintf(response, response_size, "err: invalid scratchpad command\n");
+            return;
+        }
+
+        flush_pending_desktop_switch(daemon);
+
+        if (strcmp(argv[1], "mark") == 0) {
+            if (!scratchpad_mark_focused(daemon, slot)) {
+                snprintf(response, response_size, "err: no focused window\n");
+                return;
+            }
+            snprintf(response, response_size, "ok\n");
+            return;
+        }
+
+        if (strcmp(argv[1], "unmark") == 0) {
+            if (!scratchpad_unmark_slot(daemon, slot)) {
+                snprintf(response, response_size, "err: empty scratchpad slot\n");
+                return;
+            }
+            snprintf(response, response_size, "ok\n");
+            return;
+        }
+
+        if (strcmp(argv[1], "toggle") == 0) {
+            ScratchpadSlot *sp = &daemon->scratchpads[slot];
+            if (sp->window_id == 0) {
+                snprintf(response, response_size, "err: empty scratchpad slot\n");
+                return;
+            }
+            if (sp->visible) {
+                (void)scratchpad_park_slot(daemon, slot);
+                Desktop *desktop = &daemon->desktops[daemon->active_desktop];
+                Node *focused = desktop_focused_node(desktop);
+                if (focused != NULL && focused->ax_ref != NULL &&
+                    !ax_window_is_minimized((AXUIElementRef)focused->ax_ref)) {
+                    focus_window(daemon, (AXUIElementRef)focused->ax_ref);
+                }
+            } else {
+                if (!scratchpad_show_slot(daemon, slot)) {
+                    snprintf(response, response_size, "err: scratchpad show failed\n");
+                    return;
+                }
+            }
+            snprintf(response, response_size, "ok\n");
+            return;
+        }
+
+        snprintf(response, response_size, "err: invalid scratchpad command\n");
+        return;
+    }
+
     if (strcmp(argv[0], "node") == 0) {
         Desktop *desktop = &daemon->desktops[daemon->active_desktop];
         if (argc == 2 && strcmp(argv[1], "-c") == 0) {
@@ -4756,7 +5706,7 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                 return;
             }
             if (strcmp(argv[1], "-f") == 0) {
-                desktop->focused_window_id = target->window_id;
+                desktop_set_focus(desktop, target->window_id);
                 if (target->ax_ref != NULL) {
                     focus_window(daemon, (AXUIElementRef)target->ax_ref);
                 }
@@ -5004,22 +5954,114 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
             return;
         }
 
+        if (argc == 2 && strcmp(argv[1], "-B") == 0) {
+            flush_pending_desktop_switch(daemon);
+            FloatSnapshot snapshot;
+            snapshot_init(&snapshot);
+            capture_floating(&desktop->tree, &snapshot);
+            bool ok = tree_balance(&desktop->tree, NULL);
+            restore_floating(&desktop->tree, &snapshot);
+            snapshot_free(&snapshot);
+            if (!ok) {
+                snprintf(response, response_size, "err: no tree\n");
+                return;
+            }
+            if (daemon->layout_mode == TREE_LAYOUT_MASTER_STACK) {
+                daemon->master_ratio = 0.5;
+            }
+            update_active_desktop(daemon);
+            state_save(daemon);
+            snprintf(response, response_size, "ok\n");
+            return;
+        }
+
+        if (argc == 3 && strcmp(argv[1], "-p") == 0) {
+            if (strcmp(argv[2], "cancel") == 0) {
+                desktop->has_preselect = false;
+                desktop->preselect_window_id = 0;
+                snprintf(response, response_size, "ok\n");
+                return;
+            }
+            Direction dir;
+            if (!parse_direction_arg(argv[2], &dir)) {
+                snprintf(response, response_size, "err: invalid direction\n");
+                return;
+            }
+            Node *focused = desktop_focused_node(desktop);
+            if (focused == NULL) {
+                snprintf(response, response_size, "err: no focused window\n");
+                return;
+            }
+            desktop->has_preselect = true;
+            desktop->preselect_dir = dir;
+            desktop->preselect_window_id = focused->window_id;
+            snprintf(response, response_size, "ok\n");
+            return;
+        }
+
         if (argc == 3 && strcmp(argv[1], "-t") == 0) {
             Node *focused = desktop_focused_node(desktop);
             if (focused == NULL) {
                 snprintf(response, response_size, "err: no focused window\n");
                 return;
             }
+            flush_pending_desktop_switch(daemon);
             bool was_floating = focused->floating;
+            bool was_fullscreen =
+                desktop->fullscreen_window_id == focused->window_id;
+            bool raise_focused = false;
             if (strcmp(argv[2], "tiled") == 0) {
+                if (was_fullscreen) {
+                    exit_desktop_fullscreen(daemon, desktop);
+                }
                 mark_node_tiled(daemon, focused);
             } else if (strcmp(argv[2], "floating") == 0) {
+                if (was_fullscreen) {
+                    exit_desktop_fullscreen(daemon, desktop);
+                    if (!focused->floating) {
+                        update_active_desktop(daemon);
+                    }
+                }
                 mark_node_floating(daemon, focused);
+            } else if (strcmp(argv[2], "~floating") == 0 ||
+                       strcmp(argv[2], "toggle-floating") == 0) {
+                if (was_fullscreen) {
+                    exit_desktop_fullscreen(daemon, desktop);
+                    if (!focused->floating) {
+                        update_active_desktop(daemon);
+                    }
+                }
+                if (focused->floating) {
+                    mark_node_tiled(daemon, focused);
+                } else {
+                    mark_node_floating(daemon, focused);
+                }
+            } else if (strcmp(argv[2], "fullscreen") == 0 ||
+                       strcmp(argv[2], "monocle") == 0) {
+                if (!was_fullscreen) {
+                    exit_desktop_fullscreen(daemon, desktop);
+                    enter_node_fullscreen(daemon, desktop, focused);
+                }
+                raise_focused = true;
+            } else if (strcmp(argv[2], "~fullscreen") == 0 ||
+                       strcmp(argv[2], "~monocle") == 0 ||
+                       strcmp(argv[2], "toggle-fullscreen") == 0 ||
+                       strcmp(argv[2], "toggle-monocle") == 0) {
+                if (was_fullscreen) {
+                    exit_desktop_fullscreen(daemon, desktop);
+                } else {
+                    exit_desktop_fullscreen(daemon, desktop);
+                    enter_node_fullscreen(daemon, desktop, focused);
+                    raise_focused = true;
+                }
             } else {
                 snprintf(response, response_size, "err: invalid mode\n");
                 return;
             }
             update_active_desktop(daemon);
+            if (raise_focused && focused->ax_ref != NULL) {
+                focus_window(daemon, (AXUIElementRef)focused->ax_ref);
+            }
             if (focused->floating != was_floating) {
                 state_save(daemon);
             }
@@ -5029,7 +6071,14 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
 
         if (argc == 3 && strcmp(argv[1], "-d") == 0) {
             int target = -1;
-            if (!parse_desktop_arg(argv[2], &target)) {
+            if (strcmp(argv[2], "last") == 0) {
+                if (daemon->last_desktop < 0 ||
+                    daemon->last_desktop >= DESKTOP_COUNT) {
+                    snprintf(response, response_size, "err: no last desktop\n");
+                    return;
+                }
+                target = daemon->last_desktop;
+            } else if (!parse_desktop_arg(argv[2], &target)) {
                 snprintf(response, response_size, "err: invalid desktop\n");
                 return;
             }
@@ -5342,6 +6391,21 @@ static bool setup_scan_timer(Daemon *daemon)
     return true;
 }
 
+static bool bspmrc_is_executable(void)
+{
+    const char *home = getenv("HOME");
+    if (home == NULL || home[0] == '\0') {
+        return false;
+    }
+    char script_path[PATH_MAX];
+    int written = snprintf(script_path, sizeof(script_path),
+                           "%s/.config/bspm/bspmrc", home);
+    if (written <= 0 || (size_t)written >= sizeof(script_path)) {
+        return false;
+    }
+    return access(script_path, X_OK) == 0;
+}
+
 static void launch_bspmrc(void)
 {
     const char *home = getenv("HOME");
@@ -5407,6 +6471,11 @@ static void schedule_bspmrc_launch(Daemon *d)
     if (d == NULL) {
         return;
     }
+    if (d->rc_timer != NULL) {
+        CFRunLoopTimerInvalidate(d->rc_timer);
+        CFRelease(d->rc_timer);
+        d->rc_timer = NULL;
+    }
     CFRunLoopTimerContext context = {0, d, NULL, NULL, NULL};
     CFRunLoopTimerRef timer =
         CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent(),
@@ -5419,16 +6488,232 @@ static void schedule_bspmrc_launch(Daemon *d)
     d->rc_timer = timer;
 }
 
+static double abs_double(double v)
+{
+    return v < 0.0 ? -v : v;
+}
+
+static bool point_in_rect(double x, double y, TreeRect r)
+{
+    return r.width > 0.0 && r.height > 0.0 &&
+           x >= r.x && x < r.x + r.width &&
+           y >= r.y && y < r.y + r.height;
+}
+
+static Node *find_leaf_at_point_walk(Node *node, double x, double y,
+                                     bool want_floating)
+{
+    if (node == NULL) {
+        return NULL;
+    }
+    if (!node_is_leaf(node)) {
+        Node *found = find_leaf_at_point_walk(node->first_child, x, y,
+                                              want_floating);
+        if (found != NULL) {
+            return found;
+        }
+        return find_leaf_at_point_walk(node->second_child, x, y, want_floating);
+    }
+    if (node->hidden || node->floating != want_floating) {
+        return NULL;
+    }
+    return point_in_rect(x, y, node->rect) ? node : NULL;
+}
+
+static void ffm_timer_cb(CFRunLoopTimerRef timer, void *info)
+{
+    (void)timer;
+    Daemon *daemon = (Daemon *)info;
+    if (daemon == NULL || !daemon->focus_follows_mouse ||
+        daemon->shutting_down || daemon->is_applying_layout ||
+        daemon->syncing || daemon->switch_pending) {
+        return;
+    }
+
+    CGEventRef ev = CGEventCreate(NULL);
+    if (ev == NULL) {
+        return;
+    }
+    CGPoint pt = CGEventGetLocation(ev);
+    CFRelease(ev);
+
+    if (!daemon->ffm_has_last_pos) {
+        daemon->ffm_last_x = pt.x;
+        daemon->ffm_last_y = pt.y;
+        daemon->ffm_has_last_pos = true;
+        return;
+    }
+    if (abs_double(pt.x - daemon->ffm_last_x) < 2.0 &&
+        abs_double(pt.y - daemon->ffm_last_y) < 2.0) {
+        return;
+    }
+    daemon->ffm_last_x = pt.x;
+    daemon->ffm_last_y = pt.y;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now < daemon->ignore_layout_events_until ||
+        now < daemon->self_apply_guard_until) {
+        return;
+    }
+
+    if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,
+                                 kCGMouseButtonLeft) ||
+        CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,
+                                 kCGMouseButtonRight) ||
+        CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,
+                                 kCGMouseButtonCenter)) {
+        return;
+    }
+
+    if (!point_in_rect(pt.x, pt.y, daemon->screen_rect)) {
+        return;
+    }
+
+    Desktop *desktop = &daemon->desktops[daemon->active_desktop];
+    double top_guard = desktop->tree.top_padding > 24.0
+                           ? desktop->tree.top_padding
+                           : 24.0;
+    if (pt.y < daemon->screen_rect.y + top_guard) {
+        return;
+    }
+
+    if (desktop->fullscreen_window_id != 0) {
+        return;
+    }
+
+    for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
+        ScratchpadSlot *sp = &daemon->scratchpads[s];
+        if (sp->window_id != 0 && sp->visible &&
+            point_in_rect(pt.x, pt.y, sp->frame)) {
+            return;
+        }
+    }
+
+    Node *hit = find_leaf_at_point_walk(desktop->tree.root, pt.x, pt.y, true);
+    if (hit == NULL) {
+        hit = find_leaf_at_point_walk(desktop->tree.root, pt.x, pt.y, false);
+    }
+    if (hit == NULL || hit->ax_ref == NULL ||
+        hit->window_id == desktop->focused_window_id) {
+        return;
+    }
+    if (ax_window_is_minimized((AXUIElementRef)hit->ax_ref)) {
+        return;
+    }
+
+    desktop_set_focus(desktop, hit->window_id);
+    focus_window(daemon, (AXUIElementRef)hit->ax_ref);
+}
+
+static void cancel_ffm_timer(Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return;
+    }
+    if (daemon->ffm_timer != NULL) {
+        CFRunLoopTimerInvalidate(daemon->ffm_timer);
+        CFRelease(daemon->ffm_timer);
+        daemon->ffm_timer = NULL;
+    }
+}
+
+static void sync_ffm_timer(Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return;
+    }
+    if (!daemon->focus_follows_mouse || daemon->shutting_down) {
+        cancel_ffm_timer(daemon);
+        daemon->ffm_has_last_pos = false;
+        return;
+    }
+    if (daemon->ffm_timer != NULL && CFRunLoopTimerIsValid(daemon->ffm_timer)) {
+        return;
+    }
+    cancel_ffm_timer(daemon);
+    daemon->ffm_has_last_pos = false;
+    CFRunLoopTimerContext context = {0, daemon, NULL, NULL, NULL};
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent() + FFM_POLL_INTERVAL_SEC;
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+        kCFAllocatorDefault, start, FFM_POLL_INTERVAL_SEC, 0, 0,
+        ffm_timer_cb, &context);
+    if (timer != NULL) {
+        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+        daemon->ffm_timer = timer;
+    }
+}
+
+static void cancel_display_reconfig_timer(Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return;
+    }
+    if (daemon->display_reconfig_timer != NULL) {
+        CFRunLoopTimerInvalidate(daemon->display_reconfig_timer);
+        CFRelease(daemon->display_reconfig_timer);
+        daemon->display_reconfig_timer = NULL;
+    }
+}
+
+static void display_reconfig_timer_cb(CFRunLoopTimerRef timer, void *info)
+{
+    Daemon *daemon = (Daemon *)info;
+    if (daemon != NULL && daemon->display_reconfig_timer == timer) {
+        daemon->display_reconfig_timer = NULL;
+    }
+    CFRunLoopTimerInvalidate(timer);
+    CFRelease(timer);
+    if (daemon == NULL || daemon->shutting_down) {
+        return;
+    }
+    reconfigure_displays(daemon);
+}
+
+static void schedule_display_reconfig(Daemon *daemon)
+{
+    if (daemon == NULL || daemon->shutting_down) {
+        return;
+    }
+    CFAbsoluteTime fire_date =
+        CFAbsoluteTimeGetCurrent() + DISPLAY_RECONFIG_DEBOUNCE_SEC;
+    if (daemon->display_reconfig_timer != NULL &&
+        CFRunLoopTimerIsValid(daemon->display_reconfig_timer)) {
+        CFRunLoopTimerSetNextFireDate(daemon->display_reconfig_timer, fire_date);
+        return;
+    }
+    cancel_display_reconfig_timer(daemon);
+    CFRunLoopTimerContext context = {0, daemon, NULL, NULL, NULL};
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+        kCFAllocatorDefault, fire_date, 0.0, 0, 0,
+        display_reconfig_timer_cb, &context);
+    if (timer == NULL) {
+        reconfigure_displays(daemon);
+        return;
+    }
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    daemon->display_reconfig_timer = timer;
+}
+
 static void display_reconfig_callback(CGDirectDisplayID display,
                                       CGDisplayChangeSummaryFlags flags,
                                       void *user_info)
 {
     (void)display;
     Daemon *daemon = (Daemon *)user_info;
-    if (daemon == NULL || (flags & kCGDisplayBeginConfigurationFlag)) {
+    if (daemon == NULL || daemon->shutting_down ||
+        (flags & kCGDisplayBeginConfigurationFlag)) {
         return;
     }
-    reconfigure_displays(daemon);
+    CGDisplayChangeSummaryFlags relevant =
+        kCGDisplayAddFlag | kCGDisplayRemoveFlag | kCGDisplayMovedFlag |
+        kCGDisplaySetMainFlag | kCGDisplaySetModeFlag |
+        kCGDisplayEnabledFlag | kCGDisplayDisabledFlag |
+        kCGDisplayMirrorFlag | kCGDisplayUnMirrorFlag |
+        kCGDisplayDesktopShapeChangedFlag;
+    if (flags != 0 && (flags & relevant) == 0) {
+        return;
+    }
+    schedule_display_reconfig(daemon);
 }
 
 static void unobserve_all_walk(Daemon *daemon, Node *node)
@@ -5458,8 +6743,9 @@ static void restore_hidden_windows(Daemon *daemon)
             continue;
         }
         layout_tree_preserve(daemon, &desktop->tree);
-        apply_visible_walk(daemon, desktop->tree.root);
+        apply_visible_walk(daemon, desktop->tree.root, 0, (TreeRect){0.0, 0.0, 0.0, 0.0});
     }
+    scratchpad_restore_all_visible(daemon);
     ax_batch_end();
     daemon->is_applying_layout = previous;
     daemon->self_apply_guard_until =
@@ -5473,6 +6759,8 @@ static void cleanup_daemon(Daemon *daemon)
     cancel_move_timer(daemon);
     cancel_retry_sync_timer(daemon);
     cancel_focus_guard_timers(daemon);
+    cancel_display_reconfig_timer(daemon);
+    cancel_ffm_timer(daemon);
     if (daemon->rc_timer != NULL) {
         CFRunLoopTimerInvalidate(daemon->rc_timer);
         CFRelease(daemon->rc_timer);
@@ -5543,6 +6831,13 @@ static void cleanup_daemon(Daemon *daemon)
         release_node_refs(daemon->desktops[i].tree.root);
         tree_destroy(&daemon->desktops[i].tree);
         daemon->desktops[i].focused_window_id = 0;
+        daemon->desktops[i].last_focused_window_id = 0;
+        daemon->desktops[i].fullscreen_window_id = 0;
+        daemon->desktops[i].has_preselect = false;
+        daemon->desktops[i].preselect_window_id = 0;
+    }
+    for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
+        scratchpad_clear_slot(daemon, s);
     }
 }
 
@@ -5590,12 +6885,22 @@ int main(void)
     Daemon daemon;
     memset(&daemon, 0, sizeof(daemon));
     daemon.active_desktop = 0;
+    daemon.last_desktop = -1;
     daemon.applied_desktop = 0;
     daemon.switch_pending = false;
     daemon.last_apply_time = 0.0;
     daemon.switch_timer = NULL;
     daemon.park_cfg.corner = AX_PARK_BOTTOM_RIGHT;
     daemon.park_cfg.display_index = 0;
+    daemon.top_padding_default = DEFAULT_TOP_PADDING;
+    daemon.has_top_padding_builtin = false;
+    daemon.top_padding_builtin = DEFAULT_TOP_PADDING;
+    daemon.has_top_padding_external = false;
+    daemon.top_padding_external = DEFAULT_TOP_PADDING;
+    daemon.display_reconfig_timer = NULL;
+    daemon.focus_follows_mouse = false;
+    daemon.ffm_timer = NULL;
+    daemon.ffm_has_last_pos = false;
     daemon.config_split_ratio = 0.5;
     daemon.layout_mode = TREE_LAYOUT_MASTER_STACK;
     daemon.master_ratio = 0.5;
@@ -5618,9 +6923,9 @@ int main(void)
     update_screen_bounds(&daemon);
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         tree_init(&daemon.desktops[i].tree, daemon.screen_rect);
-        daemon.desktops[i].tree.top_padding = DEFAULT_TOP_PADDING;
         daemon.desktops[i].focused_window_id = 0;
     }
+    apply_effective_top_padding(&daemon);
     load_default_rules(&daemon);
 
     if (!setup_signals(&daemon)) {

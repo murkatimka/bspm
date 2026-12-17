@@ -136,6 +136,14 @@ bool tree_resize_bsp_vertical(Tree *tree, Node *leaf, const char *edge,
 Node *tree_insert(Tree *tree, Node *target, uint32_t window_id, void *ax_ref);
 
 /*
+ * Insert a new window relative to target along an explicit direction.
+ * DIR_WEST / DIR_EAST split horizontally (new leaf first / second);
+ * DIR_NORTH / DIR_SOUTH split vertically (new leaf first / second).
+ */
+Node *tree_insert_dir(Tree *tree, Node *target, uint32_t window_id,
+                      void *ax_ref, Direction dir);
+
+/*
  * Remove a node and its subtree, collapsing its parent by promoting the sibling.
  * Returns true on success, false for invalid arguments.
  */
@@ -167,6 +175,12 @@ bool tree_resize(Tree *tree, Node *node, double delta);
 
 /* Set split_ratio of an internal node, clamped, and recompute layout. */
 bool tree_set_ratio(Tree *tree, Node *node, double ratio);
+
+/*
+ * Reset every internal split_ratio in subtree (NULL means whole tree) to 0.5
+ * and every leaf stack_weight to 1.0, then recompute layout.
+ */
+bool tree_balance(Tree *tree, Node *subtree);
 
 /*
  * Find the nearest leaf in the given direction using tiled geometry.

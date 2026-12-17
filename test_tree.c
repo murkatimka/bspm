@@ -892,6 +892,42 @@ static void test_bsp_2x2_vertical_resize(void)
     tree_destroy(&tree);
 }
 
+static void test_balance_and_preselect(void)
+{
+    Tree tree;
+    tree_init(&tree, (TreeRect){0.0, 0.0, 1000.0, 600.0});
+    tree_set_gap(&tree, 0.0, 0.0);
+
+    CHECK(!tree_balance(&tree, NULL));
+
+    Node *a = tree_insert(&tree, NULL, 1, NULL);
+    CHECK(a != NULL);
+    Node *b = tree_insert_dir(&tree, a, 2, NULL, DIR_WEST);
+    CHECK(b != NULL);
+    CHECK(tree.root->split_type == SPLIT_HORIZONTAL);
+    CHECK(tree.root->first_child == b);
+    CHECK(tree.root->second_child == tree_find_window(&tree, 1));
+    CHECK(b->rect.x == 0.0 && b->rect.width == 500.0);
+
+    Node *c = tree_insert_dir(&tree, b, 3, NULL, DIR_NORTH);
+    CHECK(c != NULL);
+    CHECK(tree.root->first_child->split_type == SPLIT_VERTICAL);
+    CHECK(tree.root->first_child->first_child == c);
+    CHECK(c->rect.y == 0.0 && c->rect.height == 300.0);
+
+    CHECK(tree_set_ratio(&tree, tree.root, 0.75));
+    CHECK(tree_set_ratio(&tree, tree.root->first_child, 0.25));
+    c->stack_weight = 3.5;
+
+    CHECK(tree_balance(&tree, NULL));
+    CHECK(tree.root->split_ratio == 0.5);
+    CHECK(tree.root->first_child->split_ratio == 0.5);
+    CHECK(c->stack_weight == 1.0);
+    CHECK(c->rect.width == 500.0 && c->rect.height == 300.0);
+
+    tree_destroy(&tree);
+}
+
 int main(void)
 {
     test_insert_and_layout();
@@ -907,6 +943,7 @@ int main(void)
     test_master_stack_weights();
     test_master_stack_vertical_resize();
     test_bsp_2x2_vertical_resize();
+    test_balance_and_preselect();
 
     if (failures != 0) {
         fprintf(stderr, "%d of %d checks failed\n", failures, checks);

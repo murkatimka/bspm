@@ -492,6 +492,100 @@ Node *tree_insert(Tree *tree, Node *target, uint32_t window_id, void *ax_ref)
     return new_leaf;
 }
 
+Node *tree_insert_dir(Tree *tree, Node *target, uint32_t window_id,
+                      void *ax_ref, Direction dir)
+{
+    if (tree == NULL) {
+        return NULL;
+    }
+
+    if (tree->root == NULL) {
+        Node *root = node_alloc(window_id, ax_ref);
+        if (root == NULL) {
+            return NULL;
+        }
+        tree->root = root;
+        tree_layout(tree);
+        return root;
+    }
+
+    if (target == NULL || !node_is_leaf(target)) {
+        return NULL;
+    }
+
+    Node *old_leaf = node_alloc(target->window_id, target->ax_ref);
+    Node *new_leaf = node_alloc(window_id, ax_ref);
+    if (old_leaf == NULL || new_leaf == NULL) {
+        free(old_leaf);
+        free(new_leaf);
+        return NULL;
+    }
+
+    old_leaf->floating = target->floating;
+    old_leaf->hidden = target->hidden;
+    old_leaf->stack_weight = target->stack_weight;
+    old_leaf->parent = target;
+    new_leaf->parent = target;
+
+    switch (dir) {
+    case DIR_WEST:
+        target->split_type = SPLIT_HORIZONTAL;
+        target->first_child = new_leaf;
+        target->second_child = old_leaf;
+        break;
+    case DIR_EAST:
+        target->split_type = SPLIT_HORIZONTAL;
+        target->first_child = old_leaf;
+        target->second_child = new_leaf;
+        break;
+    case DIR_NORTH:
+        target->split_type = SPLIT_VERTICAL;
+        target->first_child = new_leaf;
+        target->second_child = old_leaf;
+        break;
+    case DIR_SOUTH:
+    default:
+        target->split_type = SPLIT_VERTICAL;
+        target->first_child = old_leaf;
+        target->second_child = new_leaf;
+        break;
+    }
+
+    target->split_ratio = 0.5;
+    target->window_id = 0;
+    target->ax_ref = NULL;
+    target->floating = false;
+    target->hidden = false;
+
+    tree_layout(tree);
+    return new_leaf;
+}
+
+static void balance_recursive(Node *node)
+{
+    if (node == NULL) {
+        return;
+    }
+    if (node_is_leaf(node)) {
+        node->stack_weight = 1.0;
+        return;
+    }
+    node->split_ratio = 0.5;
+    balance_recursive(node->first_child);
+    balance_recursive(node->second_child);
+}
+
+bool tree_balance(Tree *tree, Node *subtree)
+{
+    if (tree == NULL || tree->root == NULL) {
+        return false;
+    }
+    Node *root = subtree != NULL ? subtree : tree->root;
+    balance_recursive(root);
+    tree_layout(tree);
+    return true;
+}
+
 bool tree_remove(Tree *tree, Node *node)
 {
     if (tree == NULL || tree->root == NULL || node == NULL) {

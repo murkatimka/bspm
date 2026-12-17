@@ -2699,7 +2699,7 @@ static void state_save(Daemon *d)
     if (written <= 0 || (size_t)written >= sizeof(temp_path)) {
         return;
     }
-    int fd = open(temp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(temp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         return;
     }

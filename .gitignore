@@ -5,3 +5,12 @@
 *.o
 *.dSYM/
 .DS_Store
+*.state
+*.state.tmp.*
+*.log
+*.plist
+*.p12
+*.pem
+*.key
+*.crt
+*.cer

@@ -27,8 +27,6 @@
 #include "ax.h"
 #include "tree.h"
 
-#define SOCKET_PATH "/tmp/bspm.socket"
-#define LEGACY_STATE_PATH "/tmp/bspm.state"
 #define DESKTOP_COUNT 9
 #define SCAN_INTERVAL_SECONDS 1.0
 #define COMMAND_MAX 512
@@ -2654,36 +2652,90 @@ static bool ensure_dir_exists(const char *path)
     return false;
 }
 
-static void resolve_state_path(char *out, size_t out_size, bool ensure_dir)
+static char g_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+
+static bool resolve_bspm_dir(char *out, size_t out_size, bool ensure_dir)
 {
+    if (out == NULL || out_size == 0) {
+        return false;
+    }
+    out[0] = '\0';
     const char *home = getenv("HOME");
-    if (home != NULL && home[0] != '\0') {
-        bool dir_ok = true;
-        if (ensure_dir) {
-            char dir[PATH_MAX];
-            const char *subdirs[] = {
-                "Library",
-                "Library/Application Support",
-                "Library/Application Support/bspm",
-            };
-            for (size_t i = 0; i < 3; i++) {
-                int dn = snprintf(dir, sizeof(dir), "%s/%s", home, subdirs[i]);
-                if (dn <= 0 || (size_t)dn >= sizeof(dir) || !ensure_dir_exists(dir)) {
-                    dir_ok = false;
-                    break;
-                }
-            }
-        }
-        if (dir_ok) {
-            int n = snprintf(out, out_size,
-                             "%s/Library/Application Support/bspm/bspm.state",
-                             home);
-            if (n > 0 && (size_t)n < out_size) {
-                return;
+    if (home == NULL || home[0] == '\0') {
+        return false;
+    }
+    int n = snprintf(out, out_size, "%s/Library/Application Support/bspm", home);
+    if (n <= 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    if (ensure_dir) {
+        char dir[PATH_MAX];
+        const char *subdirs[] = {
+            "Library",
+            "Library/Application Support",
+            "Library/Application Support/bspm",
+        };
+        for (size_t i = 0; i < 3; i++) {
+            int dn = snprintf(dir, sizeof(dir), "%s/%s", home, subdirs[i]);
+            if (dn <= 0 || (size_t)dn >= sizeof(dir) || !ensure_dir_exists(dir)) {
+                out[0] = '\0';
+                return false;
             }
         }
     }
-    (void)snprintf(out, out_size, "%s", LEGACY_STATE_PATH);
+    struct stat st;
+    if (lstat(out, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+        out[0] = '\0';
+        return false;
+    }
+    if (ensure_dir) {
+        (void)chmod(out, 0700);
+    }
+    return true;
+}
+
+static void resolve_state_path(char *out, size_t out_size, bool ensure_dir)
+{
+    if (out == NULL || out_size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    char dir[PATH_MAX];
+    if (!resolve_bspm_dir(dir, sizeof(dir), ensure_dir)) {
+        return;
+    }
+    int n = snprintf(out, out_size, "%s/bspm.state", dir);
+    if (n <= 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+    }
+}
+
+static bool resolve_socket_path(char *out, size_t out_size, bool ensure_dir)
+{
+    if (out == NULL || out_size == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    const char *override = getenv("BSPM_SOCKET");
+    if (override != NULL && override[0] != '\0') {
+        int n = snprintf(out, out_size, "%s", override);
+        if (n > 0 && (size_t)n < out_size) {
+            return true;
+        }
+        out[0] = '\0';
+        return false;
+    }
+    char dir[PATH_MAX];
+    if (!resolve_bspm_dir(dir, sizeof(dir), ensure_dir)) {
+        return false;
+    }
+    int n = snprintf(out, out_size, "%s/bspm.socket", dir);
+    if (n > 0 && (size_t)n < out_size) {
+        return true;
+    }
+    out[0] = '\0';
+    return false;
 }
 
 static void state_save(Daemon *d)
@@ -2693,6 +2745,9 @@ static void state_save(Daemon *d)
     }
     char state_path[PATH_MAX];
     resolve_state_path(state_path, sizeof(state_path), true);
+    if (state_path[0] == '\0') {
+        return;
+    }
     char temp_path[PATH_MAX];
     int written = snprintf(temp_path, sizeof(temp_path), "%s.tmp.%ld",
                            state_path, (long)getpid());
@@ -2792,10 +2847,15 @@ static void state_load(Daemon *d)
     g_saved_window_count = 0;
     char state_path[PATH_MAX];
     resolve_state_path(state_path, sizeof(state_path), false);
-    FILE *fp = fopen(state_path, "r");
-    if (fp == NULL && errno == ENOENT &&
-        strcmp(state_path, LEGACY_STATE_PATH) != 0) {
-        fp = fopen(LEGACY_STATE_PATH, "r");
+    FILE *fp = NULL;
+    if (state_path[0] != '\0') {
+        int state_fd = open(state_path, O_RDONLY | O_NOFOLLOW);
+        if (state_fd >= 0) {
+            fp = fdopen(state_fd, "r");
+            if (fp == NULL) {
+                close(state_fd);
+            }
+        }
     }
     if (fp == NULL) {
         return;
@@ -5202,13 +5262,20 @@ static bool setup_signals(Daemon *daemon)
 
 static bool setup_socket_server(Daemon *daemon)
 {
-    (void)unlink(SOCKET_PATH);
+    if (!resolve_socket_path(g_socket_path, sizeof(g_socket_path), true)) {
+        fprintf(stderr,
+                "bspm: socket path is unset or exceeds %zu bytes (set BSPM_SOCKET)\n",
+                sizeof(g_socket_path) - 1);
+        return false;
+    }
+    (void)unlink(g_socket_path);
 
     CFSocketContext context = {0, daemon, NULL, NULL, NULL};
     CFSocketRef socket_ref = CFSocketCreate(kCFAllocatorDefault, AF_UNIX, SOCK_STREAM, 0,
                                             kCFSocketAcceptCallBack,
                                             socket_accept_callback, &context);
     if (socket_ref == NULL) {
+        g_socket_path[0] = '\0';
         return false;
     }
     set_cloexec(CFSocketGetNative(socket_ref));
@@ -5216,32 +5283,39 @@ static bool setup_socket_server(Daemon *daemon)
     struct sockaddr_un address;
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", SOCKET_PATH);
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", g_socket_path);
     address.sun_len = (uint8_t)SUN_LEN(&address);
     socklen_t address_length = (socklen_t)SUN_LEN(&address);
     CFDataRef address_data = CFDataCreate(kCFAllocatorDefault,
                                           (const UInt8 *)&address,
                                           (CFIndex)address_length);
     if (address_data == NULL) {
+        CFSocketInvalidate(socket_ref);
         CFRelease(socket_ref);
+        g_socket_path[0] = '\0';
         return false;
     }
 
+    mode_t old_umask = umask(0077);
     CFSocketError error = CFSocketSetAddress(socket_ref, address_data);
+    (void)umask(old_umask);
     CFRelease(address_data);
     if (error != kCFSocketSuccess) {
         CFSocketInvalidate(socket_ref);
         CFRelease(socket_ref);
-        (void)unlink(SOCKET_PATH);
+        (void)unlink(g_socket_path);
+        g_socket_path[0] = '\0';
         return false;
     }
+    (void)chmod(g_socket_path, 0600);
     set_cloexec(CFSocketGetNative(socket_ref));
 
     CFRunLoopSourceRef source = CFSocketCreateRunLoopSource(kCFAllocatorDefault, socket_ref, 0);
     if (source == NULL) {
         CFSocketInvalidate(socket_ref);
         CFRelease(socket_ref);
-        (void)unlink(SOCKET_PATH);
+        (void)unlink(g_socket_path);
+        g_socket_path[0] = '\0';
         return false;
     }
     CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
@@ -5426,7 +5500,10 @@ static void cleanup_daemon(Daemon *daemon)
         CFRelease(daemon->server_socket);
         daemon->server_socket = NULL;
     }
-    (void)unlink(SOCKET_PATH);
+    if (g_socket_path[0] != '\0') {
+        (void)unlink(g_socket_path);
+        g_socket_path[0] = '\0';
+    }
 
     if (daemon->signal_source != NULL) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), daemon->signal_source, kCFRunLoopCommonModes);
@@ -5552,7 +5629,7 @@ int main(void)
         return 1;
     }
     if (!setup_socket_server(&daemon)) {
-        fprintf(stderr, "bspm: failed to create socket %s: %s\n", SOCKET_PATH, strerror(errno));
+        fprintf(stderr, "bspm: failed to create socket %s: %s\n", g_socket_path[0] != '\0' ? g_socket_path : "bspm.socket", strerror(errno));
         cleanup_daemon(&daemon);
         return 1;
     }

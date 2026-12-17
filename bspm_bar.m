@@ -14,7 +14,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define SOCKET_PATH "/tmp/bspm.socket"
 #define RECONNECT_DELAY_SEC 2
 
 static _Atomic int g_active_socket_fd = -1;
@@ -51,6 +50,27 @@ static _Atomic bool g_shutting_down = false;
 static void connect_and_read(BarController *controller);
 static void schedule_reconnect(BarController *controller);
 
+static bool resolve_socket_path(char *out, size_t out_size)
+{
+    if (out == NULL || out_size == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    const char *override = getenv("BSPM_SOCKET");
+    if (override != NULL && override[0] != '\0') {
+        int n = snprintf(out, out_size, "%s", override);
+        return n > 0 && (size_t)n < out_size;
+    }
+    const char *home = getenv("HOME");
+    if (home == NULL || home[0] == '\0') {
+        return false;
+    }
+    int n = snprintf(out, out_size,
+                     "%s/Library/Application Support/bspm/bspm.socket",
+                     home);
+    return n > 0 && (size_t)n < out_size;
+}
+
 static int open_socket_connection(void)
 {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -61,7 +81,10 @@ static int open_socket_connection(void)
     struct sockaddr_un address;
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", SOCKET_PATH);
+    if (!resolve_socket_path(address.sun_path, sizeof(address.sun_path))) {
+        close(fd);
+        return -1;
+    }
     address.sun_len = (uint8_t)SUN_LEN(&address);
     socklen_t address_length = (socklen_t)SUN_LEN(&address);
 

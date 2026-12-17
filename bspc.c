@@ -2,13 +2,34 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-#define SOCKET_PATH "/tmp/bspm.socket"
+static bool resolve_socket_path(char *out, size_t out_size)
+{
+    if (out == NULL || out_size == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    const char *override = getenv("BSPM_SOCKET");
+    if (override != NULL && override[0] != '\0') {
+        int n = snprintf(out, out_size, "%s", override);
+        return n > 0 && (size_t)n < out_size;
+    }
+    const char *home = getenv("HOME");
+    if (home == NULL || home[0] == '\0') {
+        return false;
+    }
+    int n = snprintf(out, out_size,
+                     "%s/Library/Application Support/bspm/bspm.socket",
+                     home);
+    return n > 0 && (size_t)n < out_size;
+}
 #define COMMAND_MAX 1024
 
 static bool send_all(int fd, const char *data, size_t length)
@@ -203,10 +224,18 @@ int main(int argc, char **argv)
     struct sockaddr_un address;
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", SOCKET_PATH);
+    if (!resolve_socket_path(address.sun_path, sizeof(address.sun_path))) {
+        fprintf(stderr, "bspc: socket path is unset or exceeds %zu bytes\n",
+                sizeof(address.sun_path) - 1);
+        close(fd);
+        return 1;
+    }
+    address.sun_len = (uint8_t)SUN_LEN(&address);
+    socklen_t address_length = (socklen_t)SUN_LEN(&address);
 
-    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-        fprintf(stderr, "bspc: cannot connect to %s: %s\n", SOCKET_PATH, strerror(errno));
+    if (connect(fd, (struct sockaddr *)&address, address_length) != 0) {
+        fprintf(stderr, "bspc: cannot connect to %s: %s\n",
+                address.sun_path, strerror(errno));
         close(fd);
         return 1;
     }

@@ -1,86 +1,95 @@
 # bspm
 
-A lightweight, keyboard-driven tiling window manager for macOS written in pure C17.
+A minimal, keyboard-driven tiling window manager for macOS written in pure C17.
 
-## Components
+- **`bspm`** — Single-threaded daemon (`CFRunLoopRun`) linking only public macOS frameworks (`ApplicationServices`, `CoreFoundation`, `CoreGraphics`). Supports BSP and Master/Stack layouts across 9 virtual desktops.
+- **`bspc`** — C17 CLI client talking to `bspm` over a private Unix socket.
+- **`bspm-bar`** — Optional AppKit menu bar utility for switching desktops, toggling layouts, and showing transient status notices.
 
-- **`bspm`** — Single-threaded daemon (`CFRunLoopRun()`) linking only against Apple's public `ApplicationServices`, `CoreFoundation`, and `CoreGraphics` frameworks. Manages a BSP (or master/stack) layout tree for virtual desktops 1–9 with no external dependencies and minimal memory usage.
-- **`bspc`** — Minimal C17 CLI client that sends ASCII commands to `bspm` over a private Unix domain socket.
-- **`bspm-bar`** — Optional Objective-C / AppKit menu bar companion showing active/occupied desktops, layout toggle, and brief status notices.
+Zero external dependencies. No private frameworks. No built-in keylogger (pair `bspc` with `skhd` or similar).
 
-If you drag a tiled window with the mouse, `bspm` snaps it back into its slot once you release the button and flashes `"it's keyboard-driven dude!"` in `bspm-bar`. Floating windows remain freely draggable.
+## Build
 
-## Requirements
-
-- macOS with Xcode Command Line Tools (`clang`, `make`)
-- Accessibility permission granted to `bspm` in **System Settings → Privacy & Security → Accessibility**
-
-## Build & Test
+Requires macOS with Xcode Command Line Tools (`clang`, `make`) and Accessibility permission granted to `bspm` in **System Settings → Privacy & Security → Accessibility**.
 
 ```zsh
 make
 make test
+sudo ln -sfn "$PWD/bspc" /usr/local/bin/bspc
 ```
 
-If a code-signing certificate named `bspm-codesign` exists in your keychain, `make` signs `bspm` with it automatically so macOS preserves Accessibility trust across rebuilds. If not, signing is skipped cleanly and the binary still runs (you can override the identity with `CODESIGN_IDENTITY="Your Identity" make`).
+If a codesigning identity named `bspm-codesign` exists in your keychain, `make` signs `bspm` automatically so Accessibility trust persists across rebuilds (override via `CODESIGN_IDENTITY="..." make`).
 
-## Running with launchd (optional)
+## Setup
 
-Sample agent templates are provided in `examples/`:
+### Startup script (`bspmrc`)
 
-- `examples/com.local.bspm.plist.example`
-- `examples/com.local.bspm-bar.plist.example`
+On launch, `bspm` executes `~/.config/bspm/bspmrc` if present and executable (`chmod +x`), with its own directory prepended to `PATH`:
 
-Copy them to `~/Library/LaunchAgents/` (without the `.example` suffix), replace `/path/to/bspm` and `YOUR_USER`, then load them with:
+```sh
+#!/bin/sh
+bspc config layout bsp
+bspc config window_gap 8
+bspc config top_padding 0
+bspc config split_ratio 0.5
+bspc config park_corner bottom-right
+bspc rule -a "System Settings" state=floating
+```
+
+### `launchd`
+
+Copy the templates from `examples/` to `~/Library/LaunchAgents/` (without `.example`), update the paths, and load them:
 
 ```zsh
 launchctl load ~/Library/LaunchAgents/com.local.bspm.plist
 launchctl load ~/Library/LaunchAgents/com.local.bspm-bar.plist
 ```
 
-Pair `bspc` with an external hotkey daemon (such as `skhd`) — `bspm` does not capture keyboard events directly.
+## CLI Reference
 
-## Common `bspc` Commands
+### Windows & Desktops
 
-```zsh
-# Switch virtual desktop (1..9)
-bspc desktop -f 1
+| Command | Action |
+| --- | --- |
+| `bspc desktop -f <1..9>` | Focus virtual desktop |
+| `bspc node -f <north\|south\|east\|west>` | Focus window in direction |
+| `bspc node -s <north\|south\|east\|west>` | Swap focused window in direction |
+| `bspc node -z <top\|bottom\|left\|right> <dx> <dy>` | Resize window edge |
+| `bspc node -R <90\|180\|270>` | Rotate parent subtree |
+| `bspc node -F <horizontal\|vertical>` | Flip parent subtree |
+| `bspc node -t <tiled\|floating>` | Set window tiling state |
+| `bspc node -d <1..9>` | Move window to desktop |
+| `bspc node -c` | Close focused window |
+| `bspc wm -r` | Reconfigure displays and retile |
 
-# Query current desktop / all desktops / state
-bspc query -d
-bspc query -D
-bspc query -s
+### Configuration
 
-# Stream live status and warning events
-bspc subscribe
+| Command | Values |
+| --- | --- |
+| `bspc config layout <mode>` | `bsp`, `master` |
+| `bspc config window_gap <px>` | Gap between tiled windows |
+| `bspc config top_padding <px>` | Extra top screen padding |
+| `bspc config split_ratio <ratio>` | Default BSP split ratio |
+| `bspc config master_ratio <ratio>` | Master area ratio (`master` layout) |
+| `bspc config park_corner [corner]` | `bottom-right`, `bottom-left`, `outer-right`, `outer-left` |
+| `bspc config park_display [0..16]` | `0` (main display) or active display index |
 
-# Layout and configuration
-bspc config layout bsp
-bspc config layout master
-bspc config master_ratio 0.5
-bspc config park_corner bottom-right   # bottom-right|bottom-left|outer-right|outer-left
-bspc config park_display 0             # 0 = main display, 1..N = active display index
+### Rules & Queries
 
-# Resize focused node edge
-bspc node -z right 40 0                # top|bottom|left|right <dx> <dy>
+| Command | Action |
+| --- | --- |
+| `bspc rule -a <target> [state=floating\|tiled\|ignore] [desktop=1..9] [title=<substr>]` | Add window rule (`target`: app name or bundle ID) |
+| `bspc rule -r <target\|all>` | Remove rule(s) |
+| `bspc rule -l` | List rules |
+| `bspc query -d \| -D \| -s` | Print active desktop, desktop counts, or full status |
+| `bspc subscribe` | Stream live status and warning events |
 
-# Window rules
-bspc rule -a "App Name or Bundle ID" state=floating desktop=2 title=Settings
-bspc rule -r "App Name or Bundle ID"
-bspc rule -l
-```
+## Notes
 
-## Privacy & Security
-
-- **Private socket:** `bspm` listens on `~/Library/Application Support/bspm/bspm.socket` (mode `0600` inside a `0700` directory) instead of `/tmp`. Set `BSPM_SOCKET` in the environment to override it.
-- **Local state file:** `~/Library/Application Support/bspm/bspm.state` (mode `0600`, written atomically with `O_NOFOLLOW` and read with `O_NOFOLLOW`) stores window PIDs, bundle IDs / app names, desktop assignments, weights, floating frames, and **window titles locally** so layouts can be restored across restarts and reboots. Nothing leaves your machine.
-- **No private frameworks:** Only public macOS Accessibility and CoreGraphics APIs are used.
-
-## Known Limitations
-
-- Applications that launch several seconds after `bspm` during a reboot may land on the active desktop if they open after initial state restoration completes.
-- Multiple windows belonging to the same application with identical titles may swap slots after a reboot.
+- **Mouse snap-back:** Dragging a tiled window snaps it back into place on release and flashes a brief notice in `bspm-bar`; floating windows drag freely.
+- **Security & state:** Socket and state live under `~/Library/Application Support/bspm/` (`0700` dir, `0600` files, atomic `O_NOFOLLOW` I/O). Override socket path with `BSPM_SOCKET`. State stores local window metadata (including titles) strictly on disk for restart/reboot recovery.
+- **Reboot recovery:** Apps that open late after login may land on the active desktop; identical-title windows of the same app may swap slots.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)

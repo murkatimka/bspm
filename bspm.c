@@ -26,6 +26,7 @@
 #define SCAN_INTERVAL_SECONDS 1.0
 #define COMMAND_MAX 512
 #define RESPONSE_MAX 1024
+#define DEFAULT_TOP_PADDING 38.0
 
 typedef struct {
     Tree tree;
@@ -56,6 +57,7 @@ typedef struct Daemon {
     CFRunLoopSourceRef signal_source;
     bool running;
     bool syncing;
+    bool is_applying_layout;
 } Daemon;
 
 typedef struct {
@@ -303,11 +305,25 @@ static void move_node_hidden(Daemon *daemon, Node *node)
 {
     node->hidden = true;
     if (node->ax_ref != NULL) {
+        bool previous = daemon->is_applying_layout;
+        daemon->is_applying_layout = true;
         ax_move_resize((AXUIElementRef)node->ax_ref,
                        CGRectMake(daemon->screen_max_x - 1.0,
                                   daemon->screen_max_y - 1.0,
                                   1.0, 1.0));
+        daemon->is_applying_layout = previous;
     }
+}
+
+static void focus_window(Daemon *daemon, AXUIElementRef element)
+{
+    if (element == NULL) {
+        return;
+    }
+    bool previous = daemon->is_applying_layout;
+    daemon->is_applying_layout = true;
+    (void)ax_focus(element);
+    daemon->is_applying_layout = previous;
 }
 
 static void apply_visible_walk(Daemon *daemon, Node *node)
@@ -344,12 +360,15 @@ static void apply_hidden_walk(Daemon *daemon, Node *node)
 static void apply_desktop_frames(Daemon *daemon, int desktop_index, bool active)
 {
     Desktop *desktop = &daemon->desktops[desktop_index];
+    bool previous = daemon->is_applying_layout;
+    daemon->is_applying_layout = true;
     if (active) {
         layout_tree_preserve(&desktop->tree);
         apply_visible_walk(daemon, desktop->tree.root);
     } else {
         apply_hidden_walk(daemon, desktop->tree.root);
     }
+    daemon->is_applying_layout = previous;
 }
 
 static void update_active_desktop(Daemon *daemon)
@@ -489,7 +508,7 @@ static bool ax_list_has_window(const AxWindowList *list, uint32_t window_id)
 
 static bool sync_windows(Daemon *daemon, bool initial)
 {
-    if (daemon->syncing) {
+    if (daemon->syncing || daemon->is_applying_layout) {
         return false;
     }
     daemon->syncing = true;
@@ -513,6 +532,28 @@ static bool sync_windows(Daemon *daemon, bool initial)
     existing.capacity = 0;
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         collect_leaf_ids_walk(daemon->desktops[i].tree.root, &existing);
+    }
+
+    bool needs_change = false;
+    for (size_t i = 0; i < existing.count; i++) {
+        if (!ax_list_has_window(&list, existing.items[i])) {
+            needs_change = true;
+            break;
+        }
+    }
+    if (!needs_change) {
+        for (size_t i = 0; i < list.count; i++) {
+            if (find_node_anywhere(daemon, list.windows[i].window_id, NULL) == NULL) {
+                needs_change = true;
+                break;
+            }
+        }
+    }
+    if (!needs_change) {
+        free(existing.items);
+        ax_window_list_destroy(&list);
+        daemon->syncing = false;
+        return true;
     }
 
     for (size_t i = 0; i < existing.count; i++) {
@@ -566,7 +607,7 @@ static bool sync_windows(Daemon *daemon, bool initial)
                 Node *focused = tree_find_window(&daemon->desktops[daemon->active_desktop].tree,
                                                  focus_id);
                 if (focused != NULL && focused->ax_ref != NULL) {
-                    ax_focus((AXUIElementRef)focused->ax_ref);
+                    focus_window(daemon, (AXUIElementRef)focused->ax_ref);
                 }
             }
         }
@@ -579,7 +620,7 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
 {
     (void)observer;
     Daemon *daemon = (Daemon *)context;
-    if (daemon == NULL || notification == NULL) {
+    if (daemon == NULL || notification == NULL || daemon->is_applying_layout) {
         return;
     }
 
@@ -692,7 +733,7 @@ static void switch_desktop(Daemon *daemon, int target)
     }
     Node *focused = desktop_focused_node(&daemon->desktops[target]);
     if (focused != NULL && focused->ax_ref != NULL) {
-        ax_focus((AXUIElementRef)focused->ax_ref);
+        focus_window(daemon, (AXUIElementRef)focused->ax_ref);
     }
 }
 
@@ -783,7 +824,7 @@ static bool move_focused_to_desktop(Daemon *daemon, int target_index)
     update_active_desktop(daemon);
     Node *focused = desktop_focused_node(source);
     if (focused != NULL && focused->ax_ref != NULL) {
-        ax_focus((AXUIElementRef)focused->ax_ref);
+        focus_window(daemon, (AXUIElementRef)focused->ax_ref);
     }
     return new_leaf != NULL;
 }
@@ -901,7 +942,7 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
             if (strcmp(argv[1], "-f") == 0) {
                 desktop->focused_window_id = target->window_id;
                 if (target->ax_ref != NULL) {
-                    ax_focus((AXUIElementRef)target->ax_ref);
+                    focus_window(daemon, (AXUIElementRef)target->ax_ref);
                 }
             } else if (target != focused) {
                 uint32_t focus_id = focused->window_id;
@@ -919,7 +960,7 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                 update_active_desktop(daemon);
                 Node *new_focus = tree_find_window(&desktop->tree, focus_id);
                 if (new_focus != NULL && new_focus->ax_ref != NULL) {
-                    ax_focus((AXUIElementRef)new_focus->ax_ref);
+                    focus_window(daemon, (AXUIElementRef)new_focus->ax_ref);
                 }
             }
             snprintf(response, response_size, "ok\n");
@@ -1196,8 +1237,8 @@ static bool setup_socket_server(Daemon *daemon)
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
     snprintf(address.sun_path, sizeof(address.sun_path), "%s", SOCKET_PATH);
-    socklen_t address_length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
-                                           strlen(address.sun_path) + 1);
+    address.sun_len = (uint8_t)SUN_LEN(&address);
+    socklen_t address_length = (socklen_t)SUN_LEN(&address);
     CFDataRef address_data = CFDataCreate(kCFAllocatorDefault,
                                           (const UInt8 *)&address,
                                           (CFIndex)address_length);
@@ -1313,6 +1354,7 @@ int main(void)
     update_screen_bounds(&daemon);
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         tree_init(&daemon.desktops[i].tree, daemon.screen_rect);
+        daemon.desktops[i].tree.top_padding = DEFAULT_TOP_PADDING;
         daemon.desktops[i].focused_window_id = 0;
     }
 

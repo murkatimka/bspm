@@ -156,7 +156,7 @@ static void shutdown_active_socket(void)
     }
     if (self.warningText.length > 0) {
         self.statusItem.button.title =
-            [NSString stringWithFormat:@"%@ · ⚠ %@",
+            [NSString stringWithFormat:@"%@ · %@",
                                        self.statusTitle, self.warningText];
         return;
     }

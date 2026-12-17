@@ -1,0 +1,57 @@
+# Sample skhd configuration for bspm
+# Copy to ~/.skhdrc and reload: skhd --restart-service
+
+# Focus window
+alt - h : bspc node -f west
+alt - j : bspc node -f south
+alt - k : bspc node -f north
+alt - l : bspc node -f east
+
+# Swap window
+alt + shift - h : bspc node -s west
+alt + shift - j : bspc node -s south
+alt + shift - k : bspc node -s north
+alt + shift - l : bspc node -s east
+
+# Resize window edges
+alt + ctrl - h : bspc node -z left -20 0
+alt + ctrl - j : bspc node -z bottom 0 20
+alt + ctrl - k : bspc node -z top 0 -20
+alt + ctrl - l : bspc node -z right 20 0
+
+# Rotate / flip parent split
+alt - r         : bspc node -R 90
+alt + shift - x : bspc node -F horizontal
+alt + shift - y : bspc node -F vertical
+
+# Tiling state & close
+alt - t         : bspc node -t tiled
+alt + shift - t : bspc node -t floating
+alt + shift - q : bspc node -c
+
+# Layout & display reconfigure
+alt - b         : bspc config layout bsp
+alt - m         : bspc config layout master
+alt + shift - r : bspc wm -r
+
+# Focus virtual desktop (1..9)
+alt - 1 : bspc desktop -f 1
+alt - 2 : bspc desktop -f 2
+alt - 3 : bspc desktop -f 3
+alt - 4 : bspc desktop -f 4
+alt - 5 : bspc desktop -f 5
+alt - 6 : bspc desktop -f 6
+alt - 7 : bspc desktop -f 7
+alt - 8 : bspc desktop -f 8
+alt - 9 : bspc desktop -f 9
+
+# Move focused window to desktop (1..9)
+alt + shift - 1 : bspc node -d 1
+alt + shift - 2 : bspc node -d 2
+alt + shift - 3 : bspc node -d 3
+alt + shift - 4 : bspc node -d 4
+alt + shift - 5 : bspc node -d 5
+alt + shift - 6 : bspc node -d 6
+alt + shift - 7 : bspc node -d 7
+alt + shift - 8 : bspc node -d 8
+alt + shift - 9 : bspc node -d 9

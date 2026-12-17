@@ -38,6 +38,14 @@ bspc config park_corner bottom-right
 bspc rule -a "System Settings" state=floating
 ```
 
+### Hotkeys (`skhd`)
+
+Copy `examples/skhdrc.example` to `~/.skhdrc` for ready-to-use navigation, resizing, layout, and desktop bindings:
+
+```zsh
+cp examples/skhdrc.example ~/.skhdrc
+```
+
 ### `launchd`
 
 Copy the templates from `examples/` to `~/Library/LaunchAgents/` (without `.example`), update the paths, and load them:

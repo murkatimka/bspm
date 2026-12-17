@@ -92,6 +92,7 @@ typedef struct {
     bool used;
     double stack_weight;
     TreeRect saved_frame;
+    char app_id[128];
     char title[256];
 } SavedWindow;
 
@@ -1672,22 +1673,174 @@ static bool live_ids_contains(const uint32_t *ids, size_t count, uint32_t window
     return false;
 }
 
-static SavedWindow *find_saved_window(pid_t pid, const char *title)
+static void sanitize_title(const char *src, char *dst, size_t cap);
+
+static void resolve_app_id(pid_t pid, char *out, size_t cap)
 {
-    SavedWindow *fallback = NULL;
-    for (size_t i = 0; i < g_saved_window_count; i++) {
-        SavedWindow *saved = &g_saved_windows[i];
-        if (saved->used || saved->pid != pid) {
-            continue;
+    if (out == NULL || cap == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (pid <= 0) {
+        return;
+    }
+    AxAppInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!ax_get_app_info(pid, &info)) {
+        return;
+    }
+    const char *src = info.bundle_id[0] != '\0' ? info.bundle_id : info.app_name;
+    if (src[0] == '\0') {
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    memcpy(out, src, len);
+    out[len] = '\0';
+}
+
+static void encode_state_token(const char *src, char *dst, size_t cap)
+{
+    if (dst == NULL || cap == 0) {
+        return;
+    }
+    if (src == NULL || src[0] == '\0') {
+        if (cap >= 2) {
+            dst[0] = '-';
+            dst[1] = '\0';
+        } else {
+            dst[0] = '\0';
         }
-        if (fallback == NULL) {
-            fallback = saved;
-        }
-        if (title != NULL && strcmp(saved->title, title) == 0) {
-            return saved;
+        return;
+    }
+    if (strcmp(src, "-") == 0 && cap >= 4) {
+        memcpy(dst, "%2D", 4);
+        return;
+    }
+    static const char hex[] = "0123456789ABCDEF";
+    size_t out = 0;
+    for (const unsigned char *cursor = (const unsigned char *)src;
+         *cursor != '\0'; cursor++) {
+        unsigned char c = *cursor;
+        if (c <= 0x20 || c == 0x7f || c == '%') {
+            if (out + 4 > cap) {
+                break;
+            }
+            dst[out++] = '%';
+            dst[out++] = hex[(c >> 4) & 0x0f];
+            dst[out++] = hex[c & 0x0f];
+        } else {
+            if (out + 2 > cap) {
+                break;
+            }
+            dst[out++] = (char)c;
         }
     }
-    return fallback;
+    if (out == 0 && cap >= 2) {
+        dst[out++] = '-';
+    }
+    dst[out] = '\0';
+}
+
+static int hex_digit_value(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    return -1;
+}
+
+static void decode_state_token(const char *src, char *dst, size_t cap)
+{
+    if (dst == NULL || cap == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    if (src == NULL || src[0] == '\0' || strcmp(src, "-") == 0) {
+        return;
+    }
+    size_t out = 0;
+    for (size_t i = 0; src[i] != '\0' && out + 1 < cap; i++) {
+        if (src[i] == '%' && src[i + 1] != '\0' && src[i + 2] != '\0') {
+            int hi = hex_digit_value(src[i + 1]);
+            int lo = hex_digit_value(src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                unsigned char val = (unsigned char)((hi << 4) | lo);
+                if (val != '\0') {
+                    dst[out++] = (char)val;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        dst[out++] = src[i];
+    }
+    dst[out] = '\0';
+}
+
+static bool saved_pid_matches_app(const SavedWindow *saved, pid_t pid,
+                                  const char *app_id)
+{
+    if (saved->pid != pid) {
+        return false;
+    }
+    if (saved->app_id[0] != '\0' && app_id != NULL && app_id[0] != '\0' &&
+        strcmp(saved->app_id, app_id) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool saved_app_matches(const SavedWindow *saved, const char *app_id)
+{
+    return saved->app_id[0] != '\0' && app_id != NULL && app_id[0] != '\0' &&
+           strcmp(saved->app_id, app_id) == 0;
+}
+
+static SavedWindow *find_saved_window(pid_t pid, const char *app_id,
+                                      const char *title)
+{
+    char clean_title[256];
+    sanitize_title(title, clean_title, sizeof(clean_title));
+    SavedWindow *match_app_title = NULL;
+    SavedWindow *match_pid = NULL;
+    SavedWindow *match_app = NULL;
+    for (size_t i = 0; i < g_saved_window_count; i++) {
+        SavedWindow *saved = &g_saved_windows[i];
+        if (saved->used) {
+            continue;
+        }
+        bool pid_ok = saved_pid_matches_app(saved, pid, app_id);
+        bool app_ok = saved_app_matches(saved, app_id);
+        bool title_ok = strcmp(saved->title, clean_title) == 0;
+        if (pid_ok && title_ok) {
+            return saved;
+        }
+        if (match_app_title == NULL && app_ok && title_ok) {
+            match_app_title = saved;
+        }
+        if (match_pid == NULL && pid_ok) {
+            match_pid = saved;
+        }
+        if (match_app == NULL && app_ok) {
+            match_app = saved;
+        }
+    }
+    if (match_app_title != NULL) {
+        return match_app_title;
+    }
+    if (match_pid != NULL) {
+        return match_pid;
+    }
+    return match_app;
 }
 
 typedef struct {
@@ -1696,6 +1849,7 @@ typedef struct {
     bool has_saved;
     bool eligible;
     char title[256];
+    char app_id[128];
 } RestoreOrderEntry;
 
 static int compare_restore_order(const void *a, const void *b)
@@ -1889,6 +2043,7 @@ static bool sync_windows(Daemon *daemon, bool initial)
                     restore_order[k].saved_index = SIZE_MAX;
                     restore_order[k].has_saved = false;
                     restore_order[k].eligible = false;
+                    restore_order[k].app_id[0] = '\0';
                     restore_order[k].title[0] = '\0';
                     uint32_t wid = list.windows[k].window_id;
                     if (find_node_anywhere(daemon, wid, NULL) != NULL ||
@@ -1898,11 +2053,17 @@ static bool sync_windows(Daemon *daemon, bool initial)
                         continue;
                     }
                     restore_order[k].eligible = true;
+                    resolve_app_id(list.windows[k].pid,
+                                   restore_order[k].app_id,
+                                   sizeof(restore_order[k].app_id));
+                    char raw_title[256];
+                    raw_title[0] = '\0';
                     (void)ax_get_window_title(list.windows[k].element,
-                                              restore_order[k].title,
-                                              sizeof(restore_order[k].title));
+                                              raw_title, sizeof(raw_title));
+                    sanitize_title(raw_title, restore_order[k].title,
+                                   sizeof(restore_order[k].title));
                 }
-                /* Pass 1: exact (pid, title) match so renamed windows do not steal slots. */
+                /* Pass 1: exact (pid, title) match for same-session restarts. */
                 for (size_t k = 0; k < restore_count; k++) {
                     if (!restore_order[k].eligible) {
                         continue;
@@ -1910,7 +2071,9 @@ static bool sync_windows(Daemon *daemon, bool initial)
                     pid_t pid = list.windows[restore_order[k].list_index].pid;
                     for (size_t s = 0; s < g_saved_window_count; s++) {
                         SavedWindow *saved = &g_saved_windows[s];
-                        if (!saved->used && saved->pid == pid &&
+                        if (!saved->used &&
+                            saved_pid_matches_app(saved, pid,
+                                                  restore_order[k].app_id) &&
                             strcmp(saved->title, restore_order[k].title) == 0) {
                             saved->used = true;
                             restore_order[k].saved_index = s;
@@ -1919,7 +2082,25 @@ static bool sync_windows(Daemon *daemon, bool initial)
                         }
                     }
                 }
-                /* Pass 2: fallback match by pid. */
+                /* Pass 2: exact (app_id, title) match across reboots. */
+                for (size_t k = 0; k < restore_count; k++) {
+                    if (!restore_order[k].eligible ||
+                        restore_order[k].has_saved) {
+                        continue;
+                    }
+                    for (size_t s = 0; s < g_saved_window_count; s++) {
+                        SavedWindow *saved = &g_saved_windows[s];
+                        if (!saved->used &&
+                            saved_app_matches(saved, restore_order[k].app_id) &&
+                            strcmp(saved->title, restore_order[k].title) == 0) {
+                            saved->used = true;
+                            restore_order[k].saved_index = s;
+                            restore_order[k].has_saved = true;
+                            break;
+                        }
+                    }
+                }
+                /* Pass 3: fallback match by pid (guarded against recycled PIDs). */
                 for (size_t k = 0; k < restore_count; k++) {
                     if (!restore_order[k].eligible ||
                         restore_order[k].has_saved) {
@@ -1928,7 +2109,26 @@ static bool sync_windows(Daemon *daemon, bool initial)
                     pid_t pid = list.windows[restore_order[k].list_index].pid;
                     for (size_t s = 0; s < g_saved_window_count; s++) {
                         SavedWindow *saved = &g_saved_windows[s];
-                        if (!saved->used && saved->pid == pid) {
+                        if (!saved->used &&
+                            saved_pid_matches_app(saved, pid,
+                                                  restore_order[k].app_id)) {
+                            saved->used = true;
+                            restore_order[k].saved_index = s;
+                            restore_order[k].has_saved = true;
+                            break;
+                        }
+                    }
+                }
+                /* Pass 4: fallback match by app_id across reboots. */
+                for (size_t k = 0; k < restore_count; k++) {
+                    if (!restore_order[k].eligible ||
+                        restore_order[k].has_saved) {
+                        continue;
+                    }
+                    for (size_t s = 0; s < g_saved_window_count; s++) {
+                        SavedWindow *saved = &g_saved_windows[s];
+                        if (!saved->used &&
+                            saved_app_matches(saved, restore_order[k].app_id)) {
                             saved->used = true;
                             restore_order[k].saved_index = s;
                             restore_order[k].has_saved = true;
@@ -2018,7 +2218,11 @@ static bool sync_windows(Daemon *daemon, bool initial)
                     window_title[0] = '\0';
                     (void)ax_get_window_title(list.windows[i].element,
                                               window_title, sizeof(window_title));
-                    saved = find_saved_window(list.windows[i].pid, window_title);
+                    char window_app_id[128];
+                    resolve_app_id(list.windows[i].pid, window_app_id,
+                                   sizeof(window_app_id));
+                    saved = find_saved_window(list.windows[i].pid,
+                                              window_app_id, window_title);
                 }
                 if (saved != NULL) {
                     saved->used = true;
@@ -2483,7 +2687,7 @@ static void state_save(Daemon *d)
     }
 
     bool ok = true;
-    if (fprintf(fp, "BSPM_STATE 1\n") < 0 ||
+    if (fprintf(fp, "BSPM_STATE 2\n") < 0 ||
         fprintf(fp, "active %d\n", d->active_desktop + 1) < 0 ||
         fprintf(fp, "layout %s\n",
                 d->layout_mode == TREE_LAYOUT_MASTER_STACK
@@ -2522,9 +2726,13 @@ static void state_save(Daemon *d)
             sanitize_title(title, clean_title, sizeof(clean_title));
             double weight =
                 node->stack_weight > 0.0 ? node->stack_weight : 1.0;
+            char app_id[128];
+            resolve_app_id(tracked->pid, app_id, sizeof(app_id));
+            char app_id_enc[384];
+            encode_state_token(app_id, app_id_enc, sizeof(app_id_enc));
             if (fprintf(fp,
-                        "win %d %d %d %.6f %d %.1f %.1f %.1f %.1f %s\n",
-                        (int)tracked->pid, desktop_index + 1,
+                        "win %d %s %d %d %.6f %d %.1f %.1f %.1f %.1f %s\n",
+                        (int)tracked->pid, app_id_enc, desktop_index + 1,
                         node->floating ? 1 : 0, weight,
                         tracked->has_saved_frame ? 1 : 0,
                         tracked->saved_frame.x, tracked->saved_frame.y,
@@ -2568,9 +2776,18 @@ static void state_load(Daemon *d)
         return;
     }
     char line[1024];
-    if (fgets(line, sizeof(line), fp) == NULL ||
-        strncmp(line, "BSPM_STATE 1", 12) != 0 ||
-        (line[12] != '\0' && line[12] != '\n' && line[12] != '\r')) {
+    int state_version = 0;
+    if (fgets(line, sizeof(line), fp) == NULL) {
+        fclose(fp);
+        return;
+    }
+    if (strncmp(line, "BSPM_STATE 2", 12) == 0 &&
+        (line[12] == '\0' || line[12] == '\n' || line[12] == '\r')) {
+        state_version = 2;
+    } else if (strncmp(line, "BSPM_STATE 1", 12) == 0 &&
+               (line[12] == '\0' || line[12] == '\n' || line[12] == '\r')) {
+        state_version = 1;
+    } else {
         fclose(fp);
         return;
     }
@@ -2624,11 +2841,24 @@ static void state_load(Daemon *d)
             double sy = 0.0;
             double sw = 0.0;
             double sh = 0.0;
-            int matched = sscanf(
-                line, "win %d %d %d %lf %d %lf %lf %lf %lf%n",
-                &pid, &desktop, &floating, &weight, &has_saved,
-                &sx, &sy, &sw, &sh, &consumed);
-            if (matched != 9 || consumed <= 0 || pid <= 0 ||
+            char app_id_enc[384];
+            app_id_enc[0] = '\0';
+            int matched = 0;
+            int expected = 0;
+            if (state_version == 2) {
+                expected = 10;
+                matched = sscanf(
+                    line, "win %d %383s %d %d %lf %d %lf %lf %lf %lf%n",
+                    &pid, app_id_enc, &desktop, &floating, &weight, &has_saved,
+                    &sx, &sy, &sw, &sh, &consumed);
+            } else {
+                expected = 9;
+                matched = sscanf(
+                    line, "win %d %d %d %lf %d %lf %lf %lf %lf%n",
+                    &pid, &desktop, &floating, &weight, &has_saved,
+                    &sx, &sy, &sw, &sh, &consumed);
+            }
+            if (matched != expected || consumed <= 0 || pid <= 0 ||
                 desktop < 1 || desktop > DESKTOP_COUNT ||
                 (floating != 0 && floating != 1) ||
                 (has_saved != 0 && has_saved != 1) || !(weight > 0.0)) {
@@ -2637,6 +2867,10 @@ static void state_load(Daemon *d)
             SavedWindow *saved = &g_saved_windows[g_saved_window_count];
             memset(saved, 0, sizeof(*saved));
             saved->pid = (pid_t)pid;
+            if (state_version == 2) {
+                decode_state_token(app_id_enc, saved->app_id,
+                                   sizeof(saved->app_id));
+            }
             saved->desktop = desktop - 1;
             saved->floating = floating != 0;
             saved->has_saved_frame = has_saved != 0;

@@ -1,16 +1,21 @@
 CC := clang
 CFLAGS := -std=c17 -O3 -Wall -Wextra
+OBJCFLAGS := -fobjc-arc -O3 -Wall -Wextra
 FRAMEWORKS := -framework ApplicationServices -framework CoreFoundation -framework CoreGraphics
+BAR_FRAMEWORKS := -framework AppKit
 
 .PHONY: all test clean
 
-all: bspm bspc
+all: bspm bspc bspm-bar
 
 bspm: bspm.o tree.o ax.o
 	$(CC) $(CFLAGS) $^ -o $@ $(FRAMEWORKS)
 
 bspc: bspc.o
 	$(CC) $(CFLAGS) $^ -o $@
+
+bspm-bar: bspm_bar.m
+	$(CC) $(OBJCFLAGS) bspm_bar.m -o $@ $(BAR_FRAMEWORKS)
 
 bspm.o: bspm.c tree.h ax.h
 	$(CC) $(CFLAGS) -c bspm.c -o $@
@@ -31,4 +36,4 @@ test: test_tree
 	./test_tree
 
 clean:
-	rm -f bspm bspc test_tree *.o
+	rm -f bspm bspc bspm-bar test_tree *.o

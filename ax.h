@@ -17,6 +17,23 @@
 bool ax_check_permissions(void);
 
 typedef struct {
+    char app_name[128];
+    char bundle_id[128];
+} AxAppInfo;
+
+/*
+ * Resolve the application display/bundle name and bundle identifier for pid.
+ * Fills out_info; returns true when at least app_name or bundle_id is non-empty.
+ */
+bool ax_get_app_info(pid_t pid, AxAppInfo *out_info);
+
+/*
+ * Copy the AX title of window into out_buf as UTF-8.
+ * Returns true only when a non-empty title was read.
+ */
+bool ax_get_window_title(AXUIElementRef window, char *out_buf, size_t out_cap);
+
+typedef struct {
     uint32_t window_id;      /* CGWindowID */
     pid_t pid;
     AXUIElementRef element;  /* Owned by AxWindowList; released by destroy. */
@@ -28,15 +45,58 @@ typedef struct {
 } AxWindowList;
 
 /*
- * Enumerate open standard windows (kAXStandardWindowSubrole) that are settable
- * for position and size. Ignore system panels, Dock and zero-sized windows.
+ * Enumerate open AXWindow windows that are settable for position and size.
+ * System panels, Dock and zero-sized windows are ignored. Dialogs are returned
+ * so callers can classify and permanently ignore their explicit subroles.
  * On success the caller must call ax_window_list_destroy().
  */
 bool ax_list_windows(AxWindowList *list);
 void ax_window_list_destroy(AxWindowList *list);
 
+/* Read the current window frame. Returns true if position and size were read. */
+bool ax_get_window_frame(AXUIElementRef window, double *x, double *y,
+                         double *w, double *h);
+
 /* Move and resize a window frame. Returns true if both attributes were set. */
 bool ax_move_resize(AXUIElementRef window, CGRect frame);
+
+/* Move only the window position (no size read or write). */
+bool ax_move_only(AXUIElementRef window, double x, double y);
+
+/* Batch EUI disable/restore operations across multiple window moves. */
+void ax_batch_begin(void);
+void ax_batch_end(void);
+
+typedef enum {
+    AX_WIN_STANDARD = 0,    /* Normal window, safe to tile. */
+    AX_WIN_NON_RESIZABLE,   /* Normal window, size attribute is not settable. */
+    AX_WIN_DIALOG_OR_POPUP, /* Explicit dialog/floating subrole. */
+    AX_WIN_UNKNOWN,         /* AXWindow with temporarily unknown/empty subrole. */
+    AX_WIN_INVALID          /* Not an AXWindow, timed out or throttled. */
+} AxWindowKind;
+
+/* Classify a window by role, subrole and size-settable capability. */
+AxWindowKind ax_classify_window(AXUIElementRef window);
+
+typedef enum {
+    AX_PARK_BOTTOM_RIGHT = 0, /* Default: bottom-right of the main display. */
+    AX_PARK_BOTTOM_LEFT,      /* Bottom-left of the main display. */
+    AX_PARK_OUTER_RIGHT,      /* Bottom-right of the right-most real display. */
+    AX_PARK_OUTER_LEFT        /* Bottom-left of the left-most real display. */
+} AxParkCorner;
+
+typedef struct {
+    AxParkCorner corner;
+    int display_index; /* 0 = main display; 1..N = active display index. */
+} AxParkConfig;
+
+/* Compute a parking point for a window of width win_w. */
+bool ax_get_park_point(const AxParkConfig *cfg, double win_w,
+                       double *out_x, double *out_y);
+
+/* Test whether a point lies inside the configured parking zone. */
+bool ax_is_point_in_park_zone(const AxParkConfig *cfg, double x, double y,
+                              double tolerance);
 
 /*
  * Activate the window's process via kAXFrontmostAttribute, mark the window as
@@ -46,6 +106,25 @@ bool ax_focus(AXUIElementRef window);
 
 /* Close a window by pressing its AX close button. */
 bool ax_close(AXUIElementRef window);
+
+/* Window state queries. */
+bool ax_window_is_fullscreen(AXUIElementRef window);
+bool ax_window_is_minimized(AXUIElementRef window);
+bool ax_window_is_alive(AXUIElementRef window);
+
+/*
+ * Read kAXRoleAttribute with the Circuit Breaker. Returns false only when the
+ * element is NULL, invalid (kAXErrorInvalidUIElement) or has no value
+ * (kAXErrorNoValue); busy/timed-out elements are treated as still valid.
+ */
+bool ax_is_window_valid(AXUIElementRef window);
+
+/*
+ * Snapshot all live CGWindowIDs (layer 0) across the whole session, including
+ * off-screen/hidden windows. Returns up to max_count IDs in out_ids and stores
+ * the written count in *out_count.
+ */
+bool ax_collect_all_window_ids(uint32_t *out_ids, size_t max_count, size_t *out_count);
 
 typedef void (*AxEventCallback)(AXObserverRef observer,
                                 AXUIElementRef element,
@@ -65,5 +144,16 @@ typedef struct AxObserverHandle AxObserverHandle;
  */
 AxObserverHandle *ax_observer_create(pid_t pid, AxEventCallback callback, void *context);
 void ax_observer_destroy(AxObserverHandle *handle);
+
+/* Return the borrowed AXObserverRef owned by handle. */
+AXObserverRef ax_observer_get_ref(AxObserverHandle *handle);
+
+/*
+ * Subscribe/unsubscribe kAXUIElementDestroyedNotification for one window.
+ * Registration succeeds when the notification is newly registered or was
+ * already registered.
+ */
+bool ax_observe_window_destroyed(AXObserverRef observer, AXUIElementRef window, void *refcon);
+void ax_unobserve_window_destroyed(AXObserverRef observer, AXUIElementRef window);
 
 #endif /* BSPM_AX_H */

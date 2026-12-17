@@ -1,6 +1,7 @@
 #include "tree.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define EPSILON 1e-6
 
@@ -33,6 +34,7 @@ static Node *node_alloc(uint32_t window_id, void *ax_ref)
     }
     node->split_type = SPLIT_NONE;
     node->split_ratio = 0.5;
+    node->stack_weight = 1.0;
     node->window_id = window_id;
     node->ax_ref = ax_ref;
     return node;
@@ -140,6 +142,306 @@ void tree_layout(Tree *tree)
         tree->bounds.height - padding,
     };
     layout_node(tree->root, available, gap);
+}
+
+static size_t count_tiled_leaves(const Node *node)
+{
+    if (node == NULL) {
+        return 0;
+    }
+    if (!node_is_internal(node)) {
+        return node->floating ? 0 : 1;
+    }
+    return count_tiled_leaves(node->first_child) + count_tiled_leaves(node->second_child);
+}
+
+static void collect_tiled_leaves(Node *node, Node **leaves, size_t *index)
+{
+    if (node == NULL) {
+        return;
+    }
+    if (!node_is_internal(node)) {
+        if (!node->floating && node_is_leaf(node)) {
+            leaves[*index] = node;
+            (*index)++;
+        }
+        return;
+    }
+    collect_tiled_leaves(node->first_child, leaves, index);
+    collect_tiled_leaves(node->second_child, leaves, index);
+}
+
+static double stack_leaf_weight(const Node *node)
+{
+    return node->stack_weight > 0.0 ? node->stack_weight : 1.0;
+}
+
+void tree_layout_master_stack(Node *root, TreeRect bounds,
+                              double window_gap, double top_padding,
+                              double master_ratio)
+{
+    if (root == NULL) {
+        return;
+    }
+
+    size_t count = count_tiled_leaves(root);
+    if (count == 0) {
+        return;
+    }
+
+    Node **leaves = malloc(count * sizeof(*leaves));
+    if (leaves == NULL) {
+        return;
+    }
+    size_t index = 0;
+    collect_tiled_leaves(root, leaves, &index);
+    if (index != count) {
+        free(leaves);
+        return;
+    }
+
+    double gap = window_gap < 0.0 ? 0.0 : window_gap;
+    double padding = top_padding;
+    if (padding < 0.0) {
+        padding = 0.0;
+    }
+    if (padding > bounds.height) {
+        padding = bounds.height;
+    }
+
+    TreeRect available = {
+        bounds.x,
+        bounds.y + padding,
+        bounds.width,
+        bounds.height - padding,
+    };
+    double half_gap = gap * 0.5;
+    double inset_x = half_gap < available.width * 0.5 ? half_gap : available.width * 0.5;
+    double inset_y = half_gap < available.height * 0.5 ? half_gap : available.height * 0.5;
+
+    TreeRect usable = {
+        available.x + inset_x,
+        available.y + inset_y,
+        available.width - 2.0 * inset_x,
+        available.height - 2.0 * inset_y,
+    };
+    if (usable.width < 0.0) {
+        usable.width = 0.0;
+    }
+    if (usable.height < 0.0) {
+        usable.height = 0.0;
+    }
+
+    if (count == 1) {
+        leaves[0]->rect = usable;
+        free(leaves);
+        return;
+    }
+
+    if (!(master_ratio >= 0.25)) {
+        master_ratio = 0.25;
+    }
+    if (master_ratio > 0.75) {
+        master_ratio = 0.75;
+    }
+
+    double master_w = (usable.width - gap) * master_ratio;
+    if (master_w < 0.0) {
+        master_w = 0.0;
+    }
+    double stack_w = usable.width - gap - master_w;
+    if (stack_w < 0.0) {
+        stack_w = 0.0;
+    }
+    double stack_x = usable.x + master_w + gap;
+
+    leaves[0]->rect.x = usable.x;
+    leaves[0]->rect.y = usable.y;
+    leaves[0]->rect.width = master_w;
+    leaves[0]->rect.height = usable.height;
+
+    size_t stack_count = count - 1;
+    double usable_h =
+        usable.height - gap * (double)(stack_count - 1);
+    if (usable_h < 0.0) {
+        usable_h = 0.0;
+    }
+    double total_weight = 0.0;
+    for (size_t i = 0; i < stack_count; i++) {
+        total_weight += stack_leaf_weight(leaves[i + 1]);
+    }
+
+    double cursor_y = usable.y;
+    for (size_t i = 0; i < stack_count; i++) {
+        double height;
+        if (i + 1 == stack_count) {
+            height = usable.y + usable.height - cursor_y;
+        } else {
+            double weight = stack_leaf_weight(leaves[i + 1]);
+            height = total_weight > 0.0
+                         ? usable_h * (weight / total_weight)
+                         : usable_h;
+        }
+        if (height < 0.0) {
+            height = 0.0;
+        }
+        leaves[i + 1]->rect.x = stack_x;
+        leaves[i + 1]->rect.y = cursor_y;
+        leaves[i + 1]->rect.width = stack_w;
+        leaves[i + 1]->rect.height = height;
+        cursor_y += height + gap;
+    }
+
+    free(leaves);
+}
+
+typedef struct {
+    const Node *target;
+    size_t tiled_seen;
+    size_t stack_count;
+    size_t target_stack_index;
+    bool found;
+    double total_weight;
+    Node *last_stack;
+    Node *prev;
+    Node *next;
+    bool after_target;
+} StackScan;
+
+static void scan_stack_dfs(Node *node, StackScan *scan)
+{
+    if (node == NULL) {
+        return;
+    }
+    if (node_is_internal(node)) {
+        scan_stack_dfs(node->first_child, scan);
+        scan_stack_dfs(node->second_child, scan);
+        return;
+    }
+    if (!node_is_leaf(node) || node->floating) {
+        return;
+    }
+
+    size_t tiled_index = scan->tiled_seen++;
+    if (tiled_index == 0) {
+        return;
+    }
+
+    size_t stack_index = scan->stack_count++;
+    scan->total_weight += stack_leaf_weight(node);
+
+    if (scan->after_target && scan->next == NULL) {
+        scan->next = node;
+    }
+    if (node == scan->target) {
+        scan->found = true;
+        scan->target_stack_index = stack_index;
+        scan->prev = scan->last_stack;
+        scan->after_target = true;
+    }
+    scan->last_stack = node;
+}
+
+bool tree_resize_master_stack_vertical(
+    Node *root,
+    Node *target,
+    const char *edge,
+    double dy,
+    double usable_h,
+    double min_frac,
+    Node **out_partner,
+    double *out_prev_target_weight,
+    double *out_prev_partner_weight)
+{
+    if (root == NULL || target == NULL || edge == NULL ||
+        usable_h <= 1.0 || dy == 0.0) {
+        return false;
+    }
+    if (!node_is_leaf(target) || target->floating) {
+        return false;
+    }
+    bool bottom = strcmp(edge, "bottom") == 0;
+    bool top = strcmp(edge, "top") == 0;
+    if (!bottom && !top) {
+        return false;
+    }
+
+    StackScan scan;
+    memset(&scan, 0, sizeof(scan));
+    scan.target = target;
+    scan_stack_dfs(root, &scan);
+    if (!scan.found || scan.stack_count < 2 ||
+        scan.target_stack_index >= scan.stack_count) {
+        return false;
+    }
+
+    size_t k = scan.stack_count;
+    size_t idx = scan.target_stack_index;
+    Node *partner = NULL;
+    double signed_dy = 0.0;
+    if (bottom) {
+        signed_dy = dy;
+        if (idx < k - 1) {
+            partner = scan.next;
+        } else {
+            partner = scan.prev;
+        }
+    } else {
+        signed_dy = -dy;
+        if (idx > 0) {
+            partner = scan.prev;
+        } else {
+            partner = scan.next;
+        }
+    }
+    if (partner == NULL || partner == target) {
+        return false;
+    }
+
+    double total_weight = scan.total_weight;
+    if (!(total_weight > 0.0)) {
+        return false;
+    }
+    if (!(min_frac >= 0.0)) {
+        min_frac = 0.0;
+    }
+    double min_w = min_frac * total_weight;
+    if (min_frac * (double)k > 1.0) {
+        min_w = (0.9 / (double)k) * total_weight;
+    }
+
+    double target_w = stack_leaf_weight(target);
+    double partner_w = stack_leaf_weight(partner);
+    double dw = (signed_dy / usable_h) * total_weight;
+    double low = min_w - target_w;
+    double high = partner_w - min_w;
+    if (low > high) {
+        return false;
+    }
+    double applied_dw = dw;
+    if (applied_dw < low) {
+        applied_dw = low;
+    }
+    if (applied_dw > high) {
+        applied_dw = high;
+    }
+    double abs_applied = applied_dw < 0.0 ? -applied_dw : applied_dw;
+    if (abs_applied < 1e-6) {
+        return false;
+    }
+
+    if (out_partner != NULL) {
+        *out_partner = partner;
+    }
+    if (out_prev_target_weight != NULL) {
+        *out_prev_target_weight = target->stack_weight;
+    }
+    if (out_prev_partner_weight != NULL) {
+        *out_prev_partner_weight = partner->stack_weight;
+    }
+    target->stack_weight = target_w + applied_dw;
+    partner->stack_weight = partner_w - applied_dw;
+    return true;
 }
 
 Node *tree_insert(Tree *tree, Node *target, uint32_t window_id, void *ax_ref)
@@ -363,6 +665,53 @@ bool tree_resize(Tree *tree, Node *node, double delta)
     }
 
     return tree_set_ratio(tree, node, node->split_ratio + delta);
+}
+
+bool tree_resize_bsp_vertical(Tree *tree, Node *leaf, const char *edge,
+                              double dy, Node **out_ancestor,
+                              double *out_prev_ratio)
+{
+    if (tree == NULL || leaf == NULL || edge == NULL ||
+        !node_is_leaf(leaf) || leaf->floating) {
+        return false;
+    }
+    bool bottom = strcmp(edge, "bottom") == 0;
+    bool top = strcmp(edge, "top") == 0;
+    if (!bottom && !top) {
+        return false;
+    }
+
+    Node *ancestor = leaf->parent;
+    while (ancestor != NULL && ancestor->split_type != SPLIT_VERTICAL) {
+        ancestor = ancestor->parent;
+    }
+    if (ancestor == NULL) {
+        return false;
+    }
+
+    double span = ancestor->rect.height;
+    if (!(span > 0.0)) {
+        return false;
+    }
+
+    Node *child = leaf;
+    while (child != NULL && child->parent != ancestor) {
+        child = child->parent;
+    }
+    if (child == NULL) {
+        return false;
+    }
+    bool in_first = ancestor->first_child == child;
+    double growth = bottom ? dy : -dy;
+    double delta = (in_first ? growth : -growth) / span;
+
+    if (out_ancestor != NULL) {
+        *out_ancestor = ancestor;
+    }
+    if (out_prev_ratio != NULL) {
+        *out_prev_ratio = ancestor->split_ratio;
+    }
+    return tree_resize(tree, ancestor, delta);
 }
 
 static double interval_overlap(double a1, double a2, double b1, double b2)

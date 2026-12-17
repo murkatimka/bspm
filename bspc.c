@@ -36,6 +36,143 @@ int main(int argc, char **argv)
         fputs("usage: bspc <command> [args...]\n", stderr);
         return 1;
     }
+    if (strcmp(argv[1], "query") == 0) {
+        if (argc != 3 ||
+            (strcmp(argv[2], "-d") != 0 &&
+             strcmp(argv[2], "-D") != 0 &&
+             strcmp(argv[2], "-s") != 0)) {
+            fputs("usage: bspc query -d|-D|-s\n", stderr);
+            return 1;
+        }
+    } else if (strcmp(argv[1], "subscribe") == 0) {
+        if (argc != 2) {
+            fputs("usage: bspc subscribe\n", stderr);
+            return 1;
+        }
+    } else if (strcmp(argv[1], "rule") == 0) {
+        static const char *rule_usage =
+            "usage: bspc rule -a <target> [state=floating|tiled|ignore] "
+            "[desktop=1..9] [title=<substr>]\n"
+            "       bspc rule -r <target|all>\n"
+            "       bspc rule -l\n";
+        if (argc < 3) {
+            fputs(rule_usage, stderr);
+            return 1;
+        }
+        if (strcmp(argv[2], "-a") == 0) {
+            if (argc < 4) {
+                fputs(rule_usage, stderr);
+                return 1;
+            }
+            bool has_target = false;
+            bool attrs_started = false;
+            for (int i = 3; i < argc; i++) {
+                const char *arg = argv[i];
+                if (strncmp(arg, "state=", 6) == 0) {
+                    attrs_started = true;
+                    const char *value = arg + 6;
+                    if (strcmp(value, "floating") != 0 &&
+                        strcmp(value, "tiled") != 0 &&
+                        strcmp(value, "ignore") != 0) {
+                        fputs(rule_usage, stderr);
+                        return 1;
+                    }
+                } else if (strncmp(arg, "desktop=", 8) == 0) {
+                    attrs_started = true;
+                    const char *value = arg + 8;
+                    if (value[0] < '1' || value[0] > '9' || value[1] != '\0') {
+                        fputs(rule_usage, stderr);
+                        return 1;
+                    }
+                } else if (strncmp(arg, "title=", 6) == 0) {
+                    attrs_started = true;
+                } else if (attrs_started) {
+                    fputs(rule_usage, stderr);
+                    return 1;
+                } else {
+                    has_target = true;
+                }
+            }
+            if (!has_target) {
+                fputs(rule_usage, stderr);
+                return 1;
+            }
+        } else if (strcmp(argv[2], "-r") == 0) {
+            if (argc < 4) {
+                fputs(rule_usage, stderr);
+                return 1;
+            }
+        } else if (strcmp(argv[2], "-l") == 0) {
+            if (argc != 3) {
+                fputs(rule_usage, stderr);
+                return 1;
+            }
+        } else {
+            fputs(rule_usage, stderr);
+            return 1;
+        }
+    } else if (strcmp(argv[1], "node") == 0) {
+        static const char *node_resize_usage =
+            "usage: bspc node -z <top|bottom|left|right> <dx> <dy>\n";
+        if (argc >= 3 && strcmp(argv[2], "-z") == 0) {
+            if (argc != 6 ||
+                (strcmp(argv[3], "top") != 0 &&
+                 strcmp(argv[3], "bottom") != 0 &&
+                 strcmp(argv[3], "left") != 0 &&
+                 strcmp(argv[3], "right") != 0)) {
+                fputs(node_resize_usage, stderr);
+                return 1;
+            }
+        }
+    } else if (strcmp(argv[1], "config") == 0) {
+        static const char *config_usage =
+            "usage: bspc config <key> [value]\n"
+            "       bspc config park_corner "
+            "[bottom-right|bottom-left|outer-right|outer-left]\n"
+            "       bspc config park_display [0..16]\n";
+        if (argc < 3) {
+            fputs(config_usage, stderr);
+            return 1;
+        }
+        if (strcmp(argv[2], "park_corner") == 0) {
+            if (argc > 4) {
+                fputs(config_usage, stderr);
+                return 1;
+            }
+            if (argc == 4 &&
+                strcmp(argv[3], "bottom-right") != 0 &&
+                strcmp(argv[3], "bottom-left") != 0 &&
+                strcmp(argv[3], "outer-right") != 0 &&
+                strcmp(argv[3], "outer-left") != 0) {
+                fputs(config_usage, stderr);
+                return 1;
+            }
+        } else if (strcmp(argv[2], "park_display") == 0) {
+            if (argc > 4) {
+                fputs(config_usage, stderr);
+                return 1;
+            }
+            if (argc == 4) {
+                const char *value = argv[3];
+                if (*value == '\0') {
+                    fputs(config_usage, stderr);
+                    return 1;
+                }
+                int parsed = 0;
+                for (const char *p = value; *p != '\0'; p++) {
+                    if (*p < '0' || *p > '9') {
+                        fputs(config_usage, stderr);
+                        return 1;
+                    }
+                    parsed = parsed * 10 + (*p - '0');
+                    if (parsed > 16) {
+                        fputs(config_usage, stderr);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
 
     char command[COMMAND_MAX];
     size_t used = 0;
@@ -82,7 +219,7 @@ int main(int argc, char **argv)
 
     char buffer[1024];
     for (;;) {
-        ssize_t received = recv(fd, buffer, sizeof(buffer), 0);
+        ssize_t received = read(fd, buffer, sizeof(buffer));
         if (received < 0) {
             if (errno == EINTR) {
                 continue;
@@ -98,6 +235,7 @@ int main(int argc, char **argv)
             close(fd);
             return 1;
         }
+        (void)fflush(stdout);
     }
 
     close(fd);

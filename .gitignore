@@ -1,0 +1,7 @@
+/bspm
+/bspc
+/bspm-bar
+/test_tree
+*.o
+*.dSYM/
+.DS_Store

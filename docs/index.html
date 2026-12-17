@@ -548,26 +548,34 @@ alt + shift - 2 : bspc node -d 2</pre>
         <button class="tab" role="tab" data-tab="rules">Rules &amp; Queries</button>
       </div>
 
-      <div class="panel active" id="tab-windows">
+            <div class="panel active" id="tab-windows">
         <table class="cli-table">
-          <tr><td>bspc desktop -f &lt;1..9&gt;</td><td>Focus virtual desktop</td></tr>
+          <tr><td>bspc desktop -f &lt;1..9|last&gt;</td><td>Focus virtual desktop</td></tr>
           <tr><td>bspc node -f &lt;north|south|east|west&gt;</td><td>Focus window in direction</td></tr>
           <tr><td>bspc node -s &lt;north|south|east|west&gt;</td><td>Swap focused window in direction</td></tr>
           <tr><td>bspc node -z &lt;top|bottom|left|right&gt; &lt;dx&gt; &lt;dy&gt;</td><td>Resize focused window edge</td></tr>
           <tr><td>bspc node -R &lt;90|180|270&gt;</td><td>Rotate parent subtree</td></tr>
           <tr><td>bspc node -F &lt;horizontal|vertical&gt;</td><td>Flip parent subtree</td></tr>
-          <tr><td>bspc node -t &lt;tiled|floating&gt;</td><td>Set window tiling state</td></tr>
-          <tr><td>bspc node -d &lt;1..9&gt;</td><td>Move window to desktop</td></tr>
+          <tr><td>bspc node -B</td><td>Balance split ratios / reset master ratio</td></tr>
+          <tr><td>bspc node -p &lt;north|south|east|west|cancel&gt;</td><td>Preselect split direction</td></tr>
+          <tr><td>bspc node -t &lt;tiled|floating|fullscreen|monocle|toggle-*&gt;</td><td>Set or toggle window state (~floating, toggle-fullscreen, etc.)</td></tr>
+          <tr><td>bspc node -d &lt;1..9|last&gt;</td><td>Move window to desktop</td></tr>
           <tr><td>bspc node -c</td><td>Close focused window</td></tr>
+          <tr><td>bspc scratchpad &lt;mark|toggle|unmark&gt; [1..9]</td><td>Manage 9 scratchpad slots</td></tr>
+          <tr><td>bspc scratchpad list</td><td>List scratchpad slots and status</td></tr>
           <tr><td>bspc wm -r</td><td>Reconfigure displays and retile</td></tr>
+          <tr><td>bspc wm --reload</td><td>Reload configuration</td></tr>
         </table>
       </div>
 
-      <div class="panel" id="tab-config">
+            <div class="panel" id="tab-config">
         <table class="cli-table">
           <tr><td>bspc config layout &lt;bsp|master&gt;</td><td>Switch active desktop layout</td></tr>
           <tr><td>bspc config window_gap &lt;px&gt;</td><td>Gap between tiled windows</td></tr>
-          <tr><td>bspc config top_padding &lt;px&gt;</td><td>Extra top screen padding</td></tr>
+          <tr><td>bspc config top_padding &lt;px&gt;</td><td>Default top screen padding</td></tr>
+          <tr><td>bspc config top_padding_builtin &lt;px|default|reset&gt;</td><td>Top padding on built-in display</td></tr>
+          <tr><td>bspc config top_padding_external &lt;px|default|reset&gt;</td><td>Top padding on external display</td></tr>
+          <tr><td>bspc config focus_follows_mouse &lt;on|off|toggle&gt;</td><td>Focus window under cursor</td></tr>
           <tr><td>bspc config split_ratio &lt;ratio&gt;</td><td>Default BSP split ratio</td></tr>
           <tr><td>bspc config master_ratio &lt;ratio&gt;</td><td>Master area ratio (master layout)</td></tr>
           <tr><td>bspc config park_corner [corner]</td><td>bottom-right · bottom-left · outer-right · outer-left</td></tr>
@@ -575,13 +583,14 @@ alt + shift - 2 : bspc node -d 2</pre>
         </table>
       </div>
 
-      <div class="panel" id="tab-rules">
+            <div class="panel" id="tab-rules">
         <table class="cli-table">
           <tr><td>bspc rule -a &lt;target&gt; [state=...] [desktop=1..9] [title=...]</td><td>Add window rule (app name or bundle ID)</td></tr>
           <tr><td>bspc rule -r &lt;target|all&gt;</td><td>Remove rule(s)</td></tr>
           <tr><td>bspc rule -l</td><td>List active rules</td></tr>
           <tr><td>bspc query -d | -D | -s</td><td>Print active desktop, counts, or full status</td></tr>
           <tr><td>bspc subscribe</td><td>Stream live status and warning events</td></tr>
+          <tr><td>bspc quit</td><td>Stop bspm daemon</td></tr>
         </table>
       </div>
     </section>

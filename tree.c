@@ -494,7 +494,7 @@ Node *tree_insert(Tree *tree, Node *target, uint32_t window_id, void *ax_ref)
 
 bool tree_remove(Tree *tree, Node *node)
 {
-    if (tree == NULL || node == NULL) {
+    if (tree == NULL || tree->root == NULL || node == NULL) {
         return false;
     }
 

@@ -383,7 +383,9 @@ static void test_remove(void)
 
     CHECK(tree_remove(&tree, w1));
     CHECK(tree.root == NULL);
-    CHECK(!tree_remove(&tree, w1));
+    Node detached = {0};
+    CHECK(!tree_remove(&tree, &detached));
+    CHECK(!tree_remove(&tree, NULL));
     tree_destroy(&tree);
 
     /* Removing the root internal node frees the whole subtree. */

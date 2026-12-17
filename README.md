@@ -2,6 +2,8 @@
 
 A minimal, keyboard-driven tiling window manager for macOS written in pure C17.
 
+![bspm demo](assets/demo.svg)
+
 - **`bspm`** — Single-threaded daemon (`CFRunLoopRun`) linking only public macOS frameworks (`ApplicationServices`, `CoreFoundation`, `CoreGraphics`). Supports BSP and Master/Stack layouts across 9 virtual desktops.
 - **`bspc`** — C17 CLI client talking to `bspm` over a private Unix socket.
 - **`bspm-bar`** — Optional AppKit menu bar utility for switching desktops, toggling layouts, and showing transient status notices.

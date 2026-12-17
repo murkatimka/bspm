@@ -1,0 +1,187 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 460" width="800" height="460" role="img" aria-label="bspm tiling window manager demo">
+  <rect x="0.5" y="0.5" width="799" height="459" rx="12" fill="#0d1117" stroke="#30363d"/>
+
+  <!-- Top macOS-style menu bar with bspm-bar -->
+  <path d="M1 12 A11 11 0 0 1 12 1 H788 A11 11 0 0 1 799 12 V32 H1 Z" fill="#161b22"/>
+  <line x1="1" y1="32" x2="799" y2="32" stroke="#21262d"/>
+
+  <text x="18" y="20" fill="#e6edf3" font-size="12" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">bspm</text>
+
+  <!-- Snap-back notice in bspm-bar -->
+  <g opacity="0">
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.8542;0.8642;0.9542;0.9642;1"/>
+    <rect x="296" y="7" width="208" height="18" rx="5" fill="#2d1f14" stroke="#f0883e" stroke-opacity="0.55"/>
+    <text x="400" y="19.5" text-anchor="middle" fill="#f0883e" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">it's keyboard-driven dude!</text>
+  </g>
+
+  <!-- Layout indicator -->
+  <rect x="628" y="7" width="56" height="18" rx="4" fill="#21262d"/>
+  <text x="656" y="19.5" text-anchor="middle" fill="#c9d1d9" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" opacity="1">BSP
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="1;1;0;0;1;1" keyTimes="0;0.4542;0.4642;0.7167;0.7267;1"/>
+  </text>
+  <text x="656" y="19.5" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" opacity="0">Master
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.4625;0.4725;0.7083;0.7183;1"/>
+  </text>
+
+  <!-- Virtual desktop pills (1 2 3) -->
+  <rect x="694" y="7" width="22" height="18" rx="4" fill="#58a6ff" fill-opacity="0.22" stroke="#58a6ff" stroke-opacity="0.7">
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="1;1;0;0;1;1" keyTimes="0;0.5792;0.5892;0.7167;0.7267;1"/>
+  </rect>
+  <rect x="722" y="7" width="22" height="18" rx="4" fill="#58a6ff" fill-opacity="0.22" stroke="#58a6ff" stroke-opacity="0.7" opacity="0">
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5875;0.5975;0.7083;0.7183;1"/>
+  </rect>
+  <text x="705" y="19.5" text-anchor="middle" fill="#e6edf3" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">1</text>
+  <text x="733" y="19.5" text-anchor="middle" fill="#c9d1d9" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">2</text>
+  <text x="761" y="19.5" text-anchor="middle" fill="#6e7681" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">3</text>
+
+  <!-- Ghost slot shown while dragging a tiled window -->
+  <rect x="405" y="44" width="379" height="183" rx="8" fill="#58a6ff" fill-opacity="0.06" stroke="#58a6ff" stroke-width="1.4" stroke-dasharray="6 4" opacity="0">
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.7792;0.7875;0.8667;0.8750;1"/>
+  </rect>
+
+  <!-- Desktop 2 windows -->
+    <g transform="translate(16 44)" opacity="0">
+      <animateTransform attributeName="transform" type="translate" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="16 44;16 44" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+      <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5917;0.6050;0.7042;0.7175;1"/>
+      <rect x="0" y="0" width="379" height="376" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="379;379" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="376;376" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+      </rect>
+      <rect x="0" y="0" width="379" height="376" rx="8" fill="none" stroke="#58a6ff" stroke-width="1.6" stroke-opacity="0">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="379;379" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="376;376" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+        <animate attributeName="stroke-opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5958;0.6042;0.7042;0.7125;1"/>
+      </rect>
+      <circle cx="14" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="24" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="34" cy="14" r="2.8" fill="#30363d"/>
+      <text x="46" y="17.5" fill="#8b949e" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">docs</text>
+      <rect x="14" y="36" width="110" height="5" rx="2.5" fill="#262c36"/>
+      <rect x="14" y="50" width="84" height="5" rx="2.5" fill="#21262d"/>
+      <rect x="14" y="64" width="100" height="5" rx="2.5" fill="#21262d"/>
+      <rect x="14" y="78" width="62" height="5" rx="2.5" fill="#21262d"/>
+    </g>
+    <g transform="translate(405 44)" opacity="0">
+      <animateTransform attributeName="transform" type="translate" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="405 44;405 44" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+      <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5917;0.6050;0.7042;0.7175;1"/>
+      <rect x="0" y="0" width="379" height="376" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="379;379" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="376;376" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+      </rect>
+
+      <circle cx="14" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="24" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="34" cy="14" r="2.8" fill="#30363d"/>
+      <text x="46" y="17.5" fill="#8b949e" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">notes</text>
+      <rect x="14" y="36" width="92" height="5" rx="2.5" fill="#262c36"/>
+      <rect x="14" y="50" width="114" height="5" rx="2.5" fill="#21262d"/>
+      <rect x="14" y="64" width="70" height="5" rx="2.5" fill="#21262d"/>
+    </g>
+
+  <!-- Desktop 1 windows -->
+    <g transform="translate(16 44)" opacity="1">
+      <animateTransform attributeName="transform" type="translate" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="16 44;16 44;56 74;56 74;16 44;16 44" keyTimes="0;0.5667;0.6000;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+      <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="1;1;0;0;1;1" keyTimes="0;0.5750;0.5900;0.7167;0.7317;1"/>
+      <rect x="0" y="0" width="768" height="376" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="768;768;379;379;429;429;439;439;379;379;768" keyTimes="0;0.0583;0.0958;0.3208;0.3625;0.4250;0.4708;0.7000;0.7333;0.9583;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="376;376" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+      </rect>
+      <rect x="0" y="0" width="768" height="376" rx="8" fill="none" stroke="#58a6ff" stroke-width="1.6" stroke-opacity="0">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="768;768;379;379;429;429;439;439;379;379;768" keyTimes="0;0.0583;0.0958;0.3208;0.3625;0.4250;0.4708;0.7000;0.7333;0.9583;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="376;376" keyTimes="0;1" keySplines="0.4 0 0.2 1"/>
+        <animate attributeName="stroke-opacity" dur="12.0s" repeatCount="indefinite" values="1;1;0;0;1;1;0;0;1;1;0;0;1;1" keyTimes="0;0.0792;0.0875;0.3208;0.3292;0.5750;0.5833;0.7208;0.7292;0.7667;0.7750;0.9708;0.9792;1"/>
+      </rect>
+      <circle cx="14" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="24" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="34" cy="14" r="2.8" fill="#30363d"/>
+      <text x="46" y="17.5" fill="#8b949e" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">zsh</text>
+      <rect x="14" y="36" width="104" height="5" rx="2.5" fill="#262c36"/>
+      <rect x="14" y="50" width="76" height="5" rx="2.5" fill="#21262d"/>
+      <rect x="14" y="64" width="96" height="5" rx="2.5" fill="#21262d"/>
+      <rect x="14" y="78" width="58" height="5" rx="2.5" fill="#21262d"/>
+    </g>
+    <g transform="translate(405 237)" opacity="0">
+      <animateTransform attributeName="transform" type="translate" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="405 237;405 237;455 237;455 237;465 173;465 173;505 203;505 203;405 237;405 237" keyTimes="0;0.3208;0.3625;0.4250;0.4708;0.5667;0.6000;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+      <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0;1;1;0;0" keyTimes="0;0.1667;0.1800;0.5750;0.5883;0.7167;0.7300;0.9625;0.9758;1"/>
+      <rect x="0" y="0" width="379" height="183" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="379;379;184;184;159;159;319;319;184;184" keyTimes="0;0.2292;0.2667;0.3208;0.3625;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="183;183;119;119;183;183" keyTimes="0;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+      </rect>
+      <rect x="0" y="0" width="379" height="183" rx="8" fill="none" stroke="#58a6ff" stroke-width="1.6" stroke-opacity="0">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="379;379;184;184;159;159;319;319;184;184" keyTimes="0;0.2292;0.2667;0.3208;0.3625;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="183;183;119;119;183;183" keyTimes="0;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="stroke-opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.1708;0.1792;0.2500;0.2583;1"/>
+      </rect>
+      <circle cx="14" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="24" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="34" cy="14" r="2.8" fill="#30363d"/>
+      <text x="46" y="17.5" fill="#8b949e" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">browser</text>
+      <rect x="14" y="36" width="86" height="5" rx="2.5" fill="#262c36"/>
+      <rect x="14" y="50" width="104" height="5" rx="2.5" fill="#21262d"/>
+      <rect x="14" y="64" width="64" height="5" rx="2.5" fill="#21262d"/>
+    </g>
+    <g transform="translate(599 237)" opacity="0">
+      <animateTransform attributeName="transform" type="translate" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="599 237;599 237;624 237;624 237;465 302;465 302;505 332;505 332;599 237;599 237" keyTimes="0;0.3208;0.3625;0.4250;0.4708;0.5667;0.6000;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+      <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0;1;1;0;0" keyTimes="0;0.2500;0.2633;0.5750;0.5883;0.7167;0.7300;0.9625;0.9758;1"/>
+      <rect x="0" y="0" width="185" height="183" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="185;185;160;160;319;319;185;185" keyTimes="0;0.3208;0.3625;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="183;183;118;118;183;183" keyTimes="0;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+      </rect>
+      <rect x="0" y="0" width="185" height="183" rx="8" fill="none" stroke="#58a6ff" stroke-width="1.6" stroke-opacity="0">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="185;185;160;160;319;319;185;185" keyTimes="0;0.3208;0.3625;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="183;183;118;118;183;183" keyTimes="0;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="stroke-opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.2542;0.2625;0.3167;0.3250;1"/>
+      </rect>
+      <circle cx="14" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="24" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="34" cy="14" r="2.8" fill="#30363d"/>
+      <text x="46" y="17.5" fill="#8b949e" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">logs</text>
+      <rect x="14" y="36" width="78" height="5" rx="2.5" fill="#262c36"/>
+      <rect x="14" y="50" width="100" height="5" rx="2.5" fill="#21262d"/>
+      <rect x="14" y="64" width="54" height="5" rx="2.5" fill="#21262d"/>
+    </g>
+    <g transform="translate(405 44)" opacity="0">
+      <animateTransform attributeName="transform" type="translate" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="405 44;405 44;455 44;455 44;465 44;465 44;505 74;505 74;405 44;405 44;325 96;325 96;405 44;405 44" keyTimes="0;0.3208;0.3625;0.4250;0.4708;0.5667;0.6000;0.7000;0.7333;0.7833;0.8292;0.8458;0.8708;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+      <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0;1;1;0;0" keyTimes="0;0.0792;0.0925;0.5750;0.5883;0.7167;0.7300;0.9625;0.9758;1"/>
+      <rect x="0" y="0" width="379" height="376" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="379;379;329;329;319;319;379;379" keyTimes="0;0.3208;0.3625;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="376;376;183;183;119;119;183;183" keyTimes="0;0.1458;0.1833;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+      </rect>
+      <rect x="0" y="0" width="379" height="376" rx="8" fill="none" stroke="#58a6ff" stroke-width="1.6" stroke-opacity="0">
+        <animate attributeName="width" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="379;379;329;329;319;319;379;379" keyTimes="0;0.3208;0.3625;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="height" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="376;376;183;183;119;119;183;183" keyTimes="0;0.1458;0.1833;0.4250;0.4708;0.7000;0.7333;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+        <animate attributeName="stroke-opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0;1;1;0;0" keyTimes="0;0.0833;0.0917;0.1667;0.1750;0.7708;0.7792;0.9625;0.9708;1"/>
+      </rect>
+      <circle cx="14" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="24" cy="14" r="2.8" fill="#30363d"/>
+      <circle cx="34" cy="14" r="2.8" fill="#30363d"/>
+      <text x="46" y="17.5" fill="#8b949e" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">nvim</text>
+      <rect x="14" y="36" width="98" height="5" rx="2.5" fill="#262c36"/>
+      <rect x="14" y="50" width="112" height="5" rx="2.5" fill="#21262d"/>
+      <rect x="14" y="64" width="68" height="5" rx="2.5" fill="#21262d"/>
+    </g>
+
+  <!-- Minimalist mouse pointer for drag snap-back -->
+  <g transform="translate(580 56)" opacity="0">
+    <animateTransform attributeName="transform" type="translate" dur="12.0s" repeatCount="indefinite" calcMode="spline" values="580 56;580 56;500 108;500 108;500 108;580 56" keyTimes="0;0.7833;0.8292;0.8458;0.8750;1" keySplines="0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1;0.4 0 0.2 1"/>
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.7667;0.7767;0.8542;0.8642;1"/>
+    <path d="M0 0 L0 16 L4.5 12.2 L7.8 18 L10 16.8 L6.8 11 L12.2 11 Z" fill="#e6edf3" stroke="#0d1117" stroke-width="1.2" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Bottom command caption -->
+  <text x="400" y="444" text-anchor="middle" fill="#8b949e" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" opacity="0">bsp tiling — automatic binary splits
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="1;1;0;0" keyTimes="0;0.3083;0.3183;1"/>
+  </text>
+  <text x="400" y="444" text-anchor="middle" fill="#8b949e" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" opacity="0">bspc node -z right 50 0
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.3208;0.3308;0.4375;0.4475;1"/>
+  </text>
+  <text x="400" y="444" text-anchor="middle" fill="#8b949e" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" opacity="0">bspc config layout master
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.4500;0.4600;0.5708;0.5808;1"/>
+  </text>
+  <text x="400" y="444" text-anchor="middle" fill="#8b949e" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" opacity="0">bspc desktop -f 2  (inactive windows park cleanly)
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5875;0.5975;0.7083;0.7183;1"/>
+  </text>
+  <text x="400" y="444" text-anchor="middle" fill="#8b949e" font-size="11.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" opacity="0">tiled drag → snap-back
+    <animate attributeName="opacity" dur="12.0s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.7292;0.7392;0.9583;0.9683;1"/>
+  </text>
+</svg>

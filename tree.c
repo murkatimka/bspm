@@ -57,11 +57,15 @@ static void swap_children(Node *node)
     node->second_child = tmp;
 }
 
+static size_t count_tiled_leaves(const Node *node);
+
 static void layout_node(Node *node, TreeRect cell, double gap)
 {
-    node->rect = cell;
-
     if (!node_is_internal(node)) {
+        if (node->floating) {
+            return;
+        }
+        node->rect = cell;
         double half_gap = gap * 0.5;
         double inset_x = half_gap < cell.width * 0.5 ? half_gap : cell.width * 0.5;
         double inset_y = half_gap < cell.height * 0.5 ? half_gap : cell.height * 0.5;
@@ -70,6 +74,21 @@ static void layout_node(Node *node, TreeRect cell, double gap)
         node->rect.y = cell.y + inset_y;
         node->rect.width = cell.width - 2.0 * inset_x;
         node->rect.height = cell.height - 2.0 * inset_y;
+        return;
+    }
+
+    size_t first_tiled = count_tiled_leaves(node->first_child);
+    size_t second_tiled = count_tiled_leaves(node->second_child);
+    if (first_tiled == 0 && second_tiled == 0) {
+        return;
+    }
+    node->rect = cell;
+    if (first_tiled == 0) {
+        layout_node(node->second_child, cell, gap);
+        return;
+    }
+    if (second_tiled == 0) {
+        layout_node(node->first_child, cell, gap);
         return;
     }
 
@@ -474,6 +493,7 @@ Node *tree_insert(Tree *tree, Node *target, uint32_t window_id, void *ax_ref)
 
     old_leaf->floating = target->floating;
     old_leaf->hidden = target->hidden;
+    old_leaf->stack_weight = target->stack_weight;
     old_leaf->parent = target;
     new_leaf->parent = target;
 
@@ -776,7 +796,10 @@ bool tree_resize_bsp_vertical(Tree *tree, Node *leaf, const char *edge,
     }
 
     Node *ancestor = leaf->parent;
-    while (ancestor != NULL && ancestor->split_type != SPLIT_VERTICAL) {
+    while (ancestor != NULL &&
+           (ancestor->split_type != SPLIT_VERTICAL ||
+            count_tiled_leaves(ancestor->first_child) == 0 ||
+            count_tiled_leaves(ancestor->second_child) == 0)) {
         ancestor = ancestor->parent;
     }
     if (ancestor == NULL) {
@@ -846,7 +869,7 @@ static void find_neighbor_dfs(const Node *node, const Node *target,
         return;
     }
 
-    if (node != target && node_is_leaf(node)) {
+    if (node != target && node_is_leaf(node) && !node->floating) {
         const TreeRect *r = &node->rect;
         const TreeRect *t = &target->rect;
         double overlap = 0.0;
@@ -907,12 +930,16 @@ Node *tree_neighbor(const Tree *tree, const Node *node, Direction dir)
     return (Node *)best.node;
 }
 
-static void find_biggest_dfs(const Node *node, const Node **best, double *best_area)
+static void find_biggest_dfs(const Node *node, bool include_floating,
+                             const Node **best, double *best_area)
 {
     if (node == NULL) {
         return;
     }
     if (node_is_leaf(node)) {
+        if (!include_floating && node->floating) {
+            return;
+        }
         double area = node->rect.width * node->rect.height;
         if (*best == NULL || area > *best_area) {
             *best = node;
@@ -920,8 +947,8 @@ static void find_biggest_dfs(const Node *node, const Node **best, double *best_a
         }
         return;
     }
-    find_biggest_dfs(node->first_child, best, best_area);
-    find_biggest_dfs(node->second_child, best, best_area);
+    find_biggest_dfs(node->first_child, include_floating, best, best_area);
+    find_biggest_dfs(node->second_child, include_floating, best, best_area);
 }
 
 Node *tree_biggest(const Tree *tree)
@@ -931,7 +958,10 @@ Node *tree_biggest(const Tree *tree)
     }
     const Node *best = NULL;
     double best_area = 0.0;
-    find_biggest_dfs(tree->root, &best, &best_area);
+    find_biggest_dfs(tree->root, false, &best, &best_area);
+    if (best == NULL) {
+        find_biggest_dfs(tree->root, true, &best, &best_area);
+    }
     return (Node *)best;
 }
 

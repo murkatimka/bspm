@@ -3597,10 +3597,16 @@ static bool resize_focused_node(Daemon *daemon, Desktop *desktop, Node *leaf,
     if (!horizontal && !vertical) {
         return false;
     }
+    if (leaf == NULL || !node_is_leaf(leaf) || leaf->floating) {
+        return false;
+    }
 
     SplitType wanted = horizontal ? SPLIT_HORIZONTAL : SPLIT_VERTICAL;
     Node *ancestor = leaf->parent;
-    while (ancestor != NULL && ancestor->split_type != wanted) {
+    while (ancestor != NULL &&
+           (ancestor->split_type != wanted ||
+            count_tiling_leaves(ancestor->first_child) == 0 ||
+            count_tiling_leaves(ancestor->second_child) == 0)) {
         ancestor = ancestor->parent;
     }
     if (ancestor == NULL) {
@@ -3612,12 +3618,21 @@ static bool resize_focused_node(Daemon *daemon, Desktop *desktop, Node *leaf,
         return false;
     }
 
-    double delta;
-    if (horizontal) {
-        delta = (strcmp(edge, "left") == 0 ? -dx : dx) / span;
-    } else {
-        delta = (strcmp(edge, "top") == 0 ? -dy : dy) / span;
+    Node *child = leaf;
+    while (child != NULL && child->parent != ancestor) {
+        child = child->parent;
     }
+    if (child == NULL) {
+        return false;
+    }
+    bool in_first = ancestor->first_child == child;
+    double growth;
+    if (horizontal) {
+        growth = strcmp(edge, "left") == 0 ? -dx : dx;
+    } else {
+        growth = strcmp(edge, "top") == 0 ? -dy : dy;
+    }
+    double delta = (in_first ? growth : -growth) / span;
 
     if (out_ancestor != NULL) {
         *out_ancestor = ancestor;
@@ -5711,6 +5726,10 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                     focus_window(daemon, (AXUIElementRef)target->ax_ref);
                 }
             } else if (target != focused) {
+                if (focused->floating || target->floating) {
+                    snprintf(response, response_size, "err: cannot swap floating\n");
+                    return;
+                }
                 uint32_t focus_id = focused->window_id;
                 FloatSnapshot snapshot;
                 snapshot_init(&snapshot);

@@ -151,6 +151,22 @@ static void test_insert_and_layout(void)
     CHECK(tree.root == NULL);
 }
 
+static void test_insert_preserves_stack_weight(void)
+{
+    Tree tree;
+    TreeRect screen = {0.0, 0.0, 1000.0, 600.0};
+    tree_init(&tree, screen);
+
+    Node *target = tree_insert(&tree, NULL, 1, NULL);
+    target->stack_weight = 2.5;
+    Node *new_leaf = tree_insert(&tree, target, 2, NULL);
+    CHECK(new_leaf != NULL);
+    CHECK(target->first_child != NULL);
+    CHECK_NEAR(target->first_child->stack_weight, 2.5);
+    CHECK_NEAR(new_leaf->stack_weight, 1.0);
+    tree_destroy(&tree);
+}
+
 static void test_top_padding(void)
 {
     Tree tree;
@@ -928,9 +944,162 @@ static void test_balance_and_preselect(void)
     tree_destroy(&tree);
 }
 
+static void test_floating_layout_two_windows(void)
+{
+    Tree tree;
+    Node *n1;
+    Node *n2;
+    setup_two(&tree, &n1, &n2);
+    Node *w1 = tree_find_window(&tree, 1);
+    Node *w2 = tree_find_window(&tree, 2);
+
+    CHECK(tree_set_ratio(&tree, n1, 0.3));
+    TreeRect w1_before = w1->rect;
+    CHECK_RECT(w1_before, 4.0, 4.0, 292.0, 592.0);
+    CHECK_RECT(w2->rect, 304.0, 4.0, 692.0, 592.0);
+
+    w1->floating = true;
+    tree_layout(&tree);
+    CHECK_NEAR(n1->split_ratio, 0.3);
+    CHECK_RECT(w1->rect, w1_before.x, w1_before.y,
+               w1_before.width, w1_before.height);
+    CHECK_RECT(w2->rect, 4.0, 4.0, 992.0, 592.0);
+
+    w1->floating = false;
+    tree_layout(&tree);
+    CHECK_NEAR(n1->split_ratio, 0.3);
+    CHECK_RECT(w1->rect, 4.0, 4.0, 292.0, 592.0);
+    CHECK_RECT(w2->rect, 304.0, 4.0, 692.0, 592.0);
+    tree_destroy(&tree);
+}
+
+static void test_floating_layout_single_window(void)
+{
+    Tree tree;
+    TreeRect screen = {0.0, 0.0, 1000.0, 600.0};
+    tree_init(&tree, screen);
+    Node *w1 = tree_insert(&tree, NULL, 1, NULL);
+    w1->floating = true;
+    w1->rect = (TreeRect){10.0, 20.0, 300.0, 200.0};
+
+    tree_layout(&tree);
+    CHECK(node_is_leaf(w1));
+    CHECK_RECT(w1->rect, 10.0, 20.0, 300.0, 200.0);
+    tree_destroy(&tree);
+}
+
+static void test_floating_layout_subtree(void)
+{
+    Tree tree;
+    Node *w1;
+    Node *w2;
+    Node *w3;
+    setup_three(&tree, &w1, &w2, &w3);
+
+    TreeRect w2_before = w2->rect;
+    TreeRect w3_before = w3->rect;
+    w2->floating = true;
+    w3->floating = true;
+    tree_layout(&tree);
+
+    CHECK_RECT(w1->rect, 4.0, 4.0, 992.0, 592.0);
+    CHECK_RECT(w2->rect, w2_before.x, w2_before.y,
+               w2_before.width, w2_before.height);
+    CHECK_RECT(w3->rect, w3_before.x, w3_before.y,
+               w3_before.width, w3_before.height);
+    tree_destroy(&tree);
+}
+
+static void test_bsp_vertical_resize_floating_branch(void)
+{
+    Tree tree;
+    Node *w1;
+    Node *w2;
+    Node *w3;
+    Node *ancestor = NULL;
+    double prev_ratio = 0.0;
+
+    /* Dead vertical ancestor with no live vertical above: fail unchanged. */
+    setup_three(&tree, &w1, &w2, &w3);
+    Node *vertical = w3->parent;
+    CHECK(vertical != NULL && vertical->split_type == SPLIT_VERTICAL);
+    w2->floating = true;
+    CHECK(!tree_resize_bsp_vertical(&tree, w3, "bottom", 10.0,
+                                    &ancestor, &prev_ratio));
+    CHECK(ancestor == NULL);
+    CHECK_NEAR(vertical->split_ratio, 0.5);
+    tree_destroy(&tree);
+
+    /* Dead vertical under a live vertical: skip dead, resize live parent. */
+    tree_init(&tree, (TreeRect){0.0, 0.0, 1000.0, 600.0});
+    Node *root_leaf = tree_insert(&tree, NULL, 1, NULL);
+    Node *leaf2 = tree_insert_dir(&tree, root_leaf, 2, NULL, DIR_SOUTH);
+    Node *leaf3 = tree_insert_dir(&tree, leaf2, 3, NULL, DIR_SOUTH);
+    Node *live = tree.root;
+    Node *dead = leaf2;
+    Node *floating_leaf = tree_find_window(&tree, 2);
+    CHECK(live != NULL && live->split_type == SPLIT_VERTICAL);
+    CHECK(dead != NULL && dead->split_type == SPLIT_VERTICAL);
+    floating_leaf->floating = true;
+
+    ancestor = NULL;
+    CHECK(tree_resize_bsp_vertical(&tree, leaf3, "bottom", 30.0,
+                                   &ancestor, &prev_ratio));
+    CHECK(ancestor == live);
+    CHECK_NEAR(prev_ratio, 0.5);
+    CHECK_NEAR(live->split_ratio, 0.45);
+    CHECK_NEAR(dead->split_ratio, 0.5);
+    tree_destroy(&tree);
+}
+
+static void test_neighbor_skips_floating(void)
+{
+    Tree tree;
+    Node *w1;
+    Node *w2;
+    Node *w3;
+    setup_three(&tree, &w1, &w2, &w3);
+
+    w2->floating = true;
+    w2->rect = (TreeRect){500.0, 4.0, 100.0, 100.0};
+    CHECK(tree_neighbor(&tree, w1, DIR_EAST) == w3);
+    tree_destroy(&tree);
+
+    Node *n1;
+    Node *n2;
+    setup_two(&tree, &n1, &n2);
+    Node *a1 = tree_find_window(&tree, 1);
+    Node *a2 = tree_find_window(&tree, 2);
+    a2->floating = true;
+    a2->rect = (TreeRect){500.0, 4.0, 100.0, 100.0};
+    CHECK(tree_neighbor(&tree, a1, DIR_EAST) == NULL);
+    tree_destroy(&tree);
+}
+
+static void test_biggest_prefers_tiled(void)
+{
+    Tree tree;
+    Node *w1;
+    Node *w2;
+    Node *w3;
+    setup_three(&tree, &w1, &w2, &w3);
+
+    w1->floating = true;
+    w1->rect = (TreeRect){0.0, 0.0, 2000.0, 2000.0};
+    CHECK(tree_biggest(&tree) == w2);
+
+    w2->floating = true;
+    w3->floating = true;
+    w2->rect = (TreeRect){0.0, 0.0, 100.0, 100.0};
+    w3->rect = (TreeRect){0.0, 0.0, 50.0, 50.0};
+    CHECK(tree_biggest(&tree) == w1);
+    tree_destroy(&tree);
+}
+
 int main(void)
 {
     test_insert_and_layout();
+    test_insert_preserves_stack_weight();
     test_top_padding();
     test_rotate();
     test_flip();
@@ -943,6 +1112,12 @@ int main(void)
     test_master_stack_weights();
     test_master_stack_vertical_resize();
     test_bsp_2x2_vertical_resize();
+    test_floating_layout_two_windows();
+    test_floating_layout_single_window();
+    test_floating_layout_subtree();
+    test_bsp_vertical_resize_floating_branch();
+    test_neighbor_skips_floating();
+    test_biggest_prefers_tiled();
     test_balance_and_preselect();
 
     if (failures != 0) {

@@ -805,14 +805,25 @@ static bool ax_window_is_manageable(AXUIElementRef window, CGRect *out_frame)
     }
 
     CFTypeRef minimize_ref = NULL;
-    if (ax_copy_attribute(window, kAXMinimizeButtonAttribute, &minimize_ref) != kAXErrorSuccess ||
-        minimize_ref == NULL) {
-        if (minimize_ref != NULL) {
-            CFRelease(minimize_ref);
-        }
-        return false;
+    AXError min_err = ax_copy_attribute(window, kAXMinimizeButtonAttribute, &minimize_ref);
+    bool has_minimize = (min_err == kAXErrorSuccess && minimize_ref != NULL);
+    if (minimize_ref != NULL) {
+        CFRelease(minimize_ref);
     }
-    CFRelease(minimize_ref);
+    if (!has_minimize) {
+        CFTypeRef subrole_ref = NULL;
+        bool is_standard =
+            ax_copy_attribute(window, kAXSubroleAttribute, &subrole_ref) == kAXErrorSuccess &&
+            subrole_ref != NULL &&
+            CFGetTypeID(subrole_ref) == CFStringGetTypeID() &&
+            CFEqual((CFStringRef)subrole_ref, kAXStandardWindowSubrole);
+        if (subrole_ref != NULL) {
+            CFRelease(subrole_ref);
+        }
+        if (!is_standard) {
+            return false;
+        }
+    }
 
     CFTypeRef title_ref = NULL;
     if (ax_copy_attribute(window, kAXTitleAttribute, &title_ref) == kAXErrorSuccess &&

@@ -1,634 +1,826 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>bspm</title>
-  <meta name="description" content="A lightweight, keyboard-driven BSP & Master/Stack tiling window manager for macOS written in pure C17. Zero external dependencies, no private frameworks.">
-  <meta property="og:title" content="bspm — tiling window manager for macOS">
-  <meta property="og:description" content="Pure C17 daemon, minimal CLI, optional AppKit bar. Zero external dependencies. No private frameworks.">
-  <meta property="og:type" content="website">
-  <meta property="og:url" content="https://murkatimka.github.io/bspm/">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1117'/%3E%3Crect x='5' y='5' width='10' height='22' rx='2' fill='%2358a6ff'/%3E%3Crect x='17' y='5' width='10' height='10' rx='2' fill='%2330363d'/%3E%3Crect x='17' y='17' width='10' height='10' rx='2' fill='%2330363d'/%3E%3C/svg%3E">
-  <style>
-    :root {
-      --bg: #090c10;
-      --surface: #0d1117;
-      --card: #131820;
-      --border: #21262d;
-      --border-strong: #30363d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --dim: #6e7681;
-      --accent: #58a6ff;
-      --accent-soft: rgba(88, 166, 255, 0.12);
-      --warn: #f0883e;
-      --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Helvetica, Arial, sans-serif;
-    }
-
-    * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--sans);
-      font-size: 15px;
-      line-height: 1.6;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    a { color: var(--text); text-decoration: none; }
-    a:hover { color: var(--accent); }
-
-    .wrap {
-      max-width: 880px;
-      margin: 0 auto;
-      padding: 0 24px;
-    }
-
-    /* Nav */
-    header {
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      background: rgba(9, 12, 16, 0.82);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      border-bottom: 1px solid var(--border);
-    }
-    .nav {
-      height: 56px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-    }
-    .brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 10px;
-      font-family: var(--mono);
-      font-weight: 600;
-      font-size: 15px;
-      letter-spacing: -0.02em;
-    }
-    .brand-icon {
-      width: 18px;
-      height: 18px;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      grid-template-rows: 1fr 1fr;
-      gap: 2px;
-    }
-    .brand-icon span { border-radius: 2px; background: var(--border-strong); }
-    .brand-icon span:first-child { grid-row: 1 / 3; background: var(--accent); }
-
-    .pill {
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--muted);
-      border: 1px solid var(--border-strong);
-      border-radius: 999px;
-      padding: 2px 8px;
-    }
-    .nav-links {
-      display: flex;
-      align-items: center;
-      gap: 20px;
-      font-size: 13.5px;
-      color: var(--muted);
-    }
-    .nav-links a { color: var(--muted); transition: color 0.15s; }
-    .nav-links a:hover { color: var(--text); }
-
-    /* Hero */
-    .hero {
-      padding: 68px 0 40px;
-    }
-    .eyebrow {
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--accent);
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      margin-bottom: 14px;
-    }
-    h1 {
-      margin: 0 0 16px;
-      font-size: clamp(32px, 5.2vw, 46px);
-      line-height: 1.12;
-      letter-spacing: -0.03em;
-      font-weight: 650;
-    }
-    .lead {
-      margin: 0 0 28px;
-      max-width: 620px;
-      font-size: 16.5px;
-      color: var(--muted);
-    }
-    .actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-      margin-bottom: 40px;
-    }
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 9px 16px;
-      border-radius: 8px;
-      font-size: 14px;
-      font-weight: 500;
-      border: 1px solid var(--border-strong);
-      background: var(--card);
-      color: var(--text);
-      transition: border-color 0.15s, background 0.15s, transform 0.1s;
-    }
-    .btn:hover {
-      border-color: var(--muted);
-      color: var(--text);
-    }
-    .btn-primary {
-      background: var(--text);
-      color: var(--bg);
-      border-color: var(--text);
-    }
-    .btn-primary:hover {
-      background: #ffffff;
-      border-color: #ffffff;
-      color: var(--bg);
-    }
-
-    .demo-frame {
-      border-radius: 14px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      padding: 8px;
-      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
-    }
-    .demo-frame img {
-      display: block;
-      width: 100%;
-      height: auto;
-      border-radius: 9px;
-    }
-
-    /* Sections */
-    section {
-      padding: 52px 0;
-      border-top: 1px solid var(--border);
-    }
-    h2 {
-      margin: 0 0 8px;
-      font-size: 21px;
-      font-weight: 600;
-      letter-spacing: -0.02em;
-    }
-    .sub {
-      margin: 0 0 28px;
-      color: var(--muted);
-      font-size: 14.5px;
-    }
-
-    /* Grid cards */
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 14px;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 20px;
-    }
-    .card-kicker {
-      font-family: var(--mono);
-      font-size: 11.5px;
-      color: var(--accent);
-      margin-bottom: 6px;
-    }
-    .card h3 {
-      margin: 0 0 6px;
-      font-size: 15.5px;
-      font-weight: 600;
-    }
-    .card p {
-      margin: 0;
-      color: var(--muted);
-      font-size: 13.8px;
-    }
-    .card code, .inline-code {
-      font-family: var(--mono);
-      font-size: 12.5px;
-      background: #161b22;
-      border: 1px solid var(--border);
-      padding: 1px 5px;
-      border-radius: 5px;
-      color: var(--text);
-    }
-
-    /* Architecture strip */
-    .arch {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 14px;
-      margin-top: 14px;
-    }
-    .arch .card {
-      padding: 16px 18px;
-    }
-    .arch-name {
-      font-family: var(--mono);
-      font-size: 14px;
-      font-weight: 600;
-      color: var(--text);
-      margin-bottom: 6px;
-    }
-
-    /* Code blocks */
-    .code-wrap {
-      position: relative;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      margin-bottom: 16px;
-      overflow: hidden;
-    }
-    .code-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 8px 14px;
-      border-bottom: 1px solid var(--border);
-      background: #11161d;
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--muted);
-    }
-    .copy-btn {
-      flex-shrink: 0;
-      font-family: var(--mono);
-      font-size: 11.5px;
-      color: var(--muted);
-      background: transparent;
-      border: 1px solid var(--border-strong);
-      border-radius: 6px;
-      padding: 3px 9px;
-      cursor: pointer;
-      transition: color 0.15s, border-color 0.15s;
-    }
-    .copy-btn:hover { color: var(--text); border-color: var(--muted); }
-    .copy-btn.copied { color: var(--accent); border-color: var(--accent); }
-    pre {
-      margin: 0;
-      padding: 16px;
-      overflow-x: auto;
-      font-family: var(--mono);
-      font-size: 13px;
-      line-height: 1.65;
-      color: var(--text);
-    }
-    .cm { color: var(--dim); }
-
-    /* Tabs + CLI table */
-    .tabs {
-      display: inline-flex;
-      flex-wrap: wrap;
-      max-width: 100%;
-      gap: 4px;
-      padding: 4px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      margin-bottom: 18px;
-    }
-    .tab {
-      font-family: var(--mono);
-      font-size: 12.5px;
-      padding: 6px 12px;
-      border-radius: 6px;
-      border: none;
-      background: transparent;
-      color: var(--muted);
-      cursor: pointer;
-      transition: background 0.15s, color 0.15s;
-    }
-    .tab:hover { color: var(--text); }
-    .tab.active {
-      background: #1b222c;
-      color: var(--text);
-    }
-    .panel { display: none; }
-    .panel.active { display: block; }
-
-    .cli-table {
-      width: 100%;
-      border-collapse: collapse;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      overflow: hidden;
-      font-size: 13.5px;
-    }
-    .cli-table tr { border-bottom: 1px solid var(--border); }
-    .cli-table tr:last-child { border-bottom: none; }
-    .cli-table td {
-      padding: 11px 16px;
-      vertical-align: top;
-    }
-    .cli-table td:first-child {
-      font-family: var(--mono);
-      font-size: 12.6px;
-      color: var(--text);
-      white-space: nowrap;
-      width: 54%;
-    }
-    .cli-table td:last-child { color: var(--muted); }
-
-    .note {
-      margin-top: 18px;
-      padding: 14px 16px;
-      border-radius: 10px;
-      border: 1px solid rgba(240, 136, 62, 0.28);
-      background: rgba(240, 136, 62, 0.06);
-      font-size: 13.5px;
-      color: var(--muted);
-    }
-    .note strong {
-      color: var(--warn);
-      font-family: var(--mono);
-      font-weight: 500;
-      font-size: 12.8px;
-    }
-
-    footer {
-      border-top: 1px solid var(--border);
-      padding: 28px 0 44px;
-      color: var(--dim);
-      font-size: 13px;
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    footer a { color: var(--muted); }
-    footer a:hover { color: var(--text); }
-
-    @media (max-width: 700px) {
-      .hero { padding-top: 44px; }
-      .grid, .arch { grid-template-columns: 1fr; }
-      .nav-links a:not(.keep) { display: none; }
-      .wrap { padding: 0 16px; }
-      .cli-table td:first-child { white-space: normal; width: auto; overflow-wrap: anywhere; }
-      .cli-table tr { display: grid; padding: 8px 0; }
-      .cli-table td { padding: 3px 14px; }
-    }
-  </style>
+mono); font-variant-numeric:tabular-nums; }
+.shell { width:100%; max-width:1180px; margin:0 auto; }
+.masthead { position:sticky; top:0; z-index:50; background-color:var(--bg); border-bottom:1px solid var(--line); }
+.masthead-inner { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; padding:10px 16px; }
+.brand { display:inline-flex; align-items:center; gap:8px; min-width:0; }
+.brand-icon { width:26px; height:26px; flex:0 0 26px; }
+.brand-wordmark { font-size:16px; font-weight:600; letter-spacing:-0.02em; }
+.brand-tag { font-size:10px; color:var(--muted); border:1px solid var(--line); padding:1px 5px; letter-spacing:0.03em; white-space:nowrap; }
+.masthead-nav { display:none; align-items:center; gap:20px; font-size:11px; letter-spacing:0.06em; text-transform:uppercase; color:var(--muted); }
+.masthead-nav a:hover { color:var(--ink); }
+.masthead-right { display:flex; align-items:center; gap:8px; min-width:0; }
+.theme-switch { display:inline-flex; border:1px solid var(--line-strong); background-color:var(--surface); }
+.theme-opt { padding:4px 8px; font-size:10px; letter-spacing:0.05em; text-transform:uppercase; color:var(--muted); border-right:1px solid var(--line-strong); transition:background-color 0.1s ease,color 0.1s ease; }
+.theme-opt:last-child { border-right:0; }
+.theme-opt.active { background-color:var(--ink); color:var(--bg); font-weight:600; }
+.gh-link { padding:4px 8px; font-size:10px; letter-spacing:0.05em; text-transform:uppercase; border:1px solid var(--line-strong); color:var(--ink); background-color:var(--surface); transition:border-color 0.1s ease,color 0.1s ease; }
+.gh-link:hover { border-color:var(--accent); color:var(--accent-text); }
+.hero { padding:24px 16px 28px; border-bottom:1px solid var(--line); }
+.hero-head { max-width:700px; margin-bottom:20px; }
+.hero-kicker { font-size:10px; letter-spacing:0.06em; text-transform:uppercase; color:var(--muted); margin-bottom:8px; }
+.hero-kicker span { color:var(--accent-text); }
+.hero-title { font-size:clamp(1.65rem,5.2vw,2.6rem); font-weight:500; letter-spacing:-0.03em; line-height:1.08; margin-bottom:10px; }
+.hero-sub { font-size:14px; color:var(--muted); line-height:1.55; max-width:620px; }
+.hero-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
+.btn { display:inline-flex; align-items:center; gap:4px; padding:7px 11px; font-size:10px; letter-spacing:0.05em; text-transform:uppercase; border:1px solid var(--line-strong); background-color:var(--surface); color:var(--ink); transition:border-color 0.1s ease,color 0.1s ease; }
+.btn:hover { border-color:var(--accent); color:var(--accent-text); }
+.btn-primary { background-color:var(--accent); border-color:var(--accent); color:var(--accent-ink); font-weight:600; }
+.btn-primary:hover { border-color:var(--accent-text); color:var(--accent-ink); }
+.stage-frame { border:1px solid var(--line-strong); background-color:var(--surface); min-width:0; max-width:100%; overflow:clip; }
+.menubar { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px; background-color:var(--surface-alt); border-bottom:1px solid var(--line); font-size:10px; min-width:0; }
+.ws-tabs { display:inline-flex; flex-shrink:0; border:1px solid var(--line-strong); background-color:var(--surface); }
+.ws-btn { min-width:24px; padding:2px 8px; font-size:10px; color:var(--muted); border-right:1px solid var(--line-strong); transition:background-color 0.1s ease,color 0.1s ease; }
+.ws-btn:last-child { border-right:0; }
+.ws-btn:hover:not(.active) { color:var(--ink); }
+.ws-btn.active { background-color:var(--accent); color:var(--accent-ink); font-weight:700; }
+.menubar-right { display:flex; align-items:center; justify-content:flex-end; gap:6px; min-width:0; color:var(--muted); font-size:10px; }
+.menubar-status { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.menubar-status.is-warning { color:var(--accent-text); font-weight:700; }
+.mini-icon-wrap { width:18px; height:18px; display:inline-flex; align-items:center; justify-content:center; border:1px solid var(--line-strong); background-color:var(--surface); padding:1px; flex:0 0 18px; }
+.mini-icon-wrap svg { width:14px; height:14px; }
+.stage-body { display:grid; grid-template-columns:minmax(0,1fr); }
+.bsp-canvas-wrap { position:relative; padding:10px; background-color:var(--bg); border-bottom:1px solid var(--line); }
+.bsp-canvas { position:relative; width:100%; height:310px; background-color:var(--bg); user-select:none; -webkit-user-select:none; }
+.bsp-tile { position:absolute; background-color:var(--surface); border:1px solid var(--line-strong); display:flex; flex-direction:column; overflow:hidden; cursor:pointer; transition:left 110ms cubic-bezier(0.2,0.9,0.2,1),top 110ms cubic-bezier(0.2,0.9,0.2,1),width 110ms cubic-bezier(0.2,0.9,0.2,1),height 110ms cubic-bezier(0.2,0.9,0.2,1),border-color 110ms ease; }
+.bsp-tile::after { content:""; position:absolute; inset:0; border:1px solid var(--accent); opacity:0; pointer-events:none; }
+.bsp-tile.is-locked::after { animation:lockFlash 500ms ease-out 1; }
+@keyframes lockFlash {
+  0% { opacity:1; }
+  100% { opacity:0; }
+}
+.bsp-tile.is-focused { border-color:var(--accent); z-index:4; }
+.bsp-canvas.is-dragging .bsp-tile,.bsp-canvas.is-dragging .bsp-divider { transition:none; }
+.tile-bar { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 7px; border-bottom:1px solid var(--line); background-color:var(--surface-alt); font-size:10px; flex-shrink:0; min-width:0; touch-action:pan-y; }
+.tile-app { display:inline-flex; align-items:center; gap:5px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.tile-dot { width:6px; height:6px; background-color:var(--line-strong); flex:0 0 6px; }
+.bsp-tile.is-focused .tile-dot { background-color:var(--accent); }
+.tile-meta { font-size:9px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.tile-wireframe { padding:9px 8px; display:flex; flex-direction:column; gap:6px; flex:1; overflow:hidden; }
+.wf-line { height:4px; background-color:var(--wire); flex-shrink:0; }
+.wf-line.strong { background-color:var(--wire-strong); }
+.bsp-divider { position:absolute; z-index:10; display:flex; align-items:center; justify-content:center; touch-action:none; }
+.bsp-divider::before { content:""; position:absolute; }
+.bsp-divider.dir-v { cursor:col-resize; }
+.bsp-divider.dir-h { cursor:row-resize; }
+.bsp-divider.dir-v::before { top:0; bottom:0; left:-6px; right:-6px; }
+.bsp-divider.dir-h::before { left:0; right:0; top:-6px; bottom:-6px; }
+.bsp-divider::after { content:""; display:block; background-color:var(--line-strong); transition:background-color 0.1s ease; }
+.bsp-divider.dir-v::after { width:1px; height:100%; }
+.bsp-divider.dir-h::after { width:100%; height:1px; }
+.bsp-divider:hover::after,.bsp-divider.dragging::after { background-color:var(--accent); }
+.ratio-pill { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); pointer-events:none; background-color:var(--surface-alt); border:1px solid var(--line-strong); color:var(--muted); font-size:9px; line-height:1.2; padding:1px 4px; white-space:nowrap; transition:background-color 0.1s ease,color 0.1s ease,border-color 0.1s ease; }
+.bsp-divider:hover .ratio-pill,.bsp-divider.dragging .ratio-pill { background-color:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
+@media (pointer:coarse) {
+  .bsp-divider.dir-v::before { left:-10px; right:-10px; }
+  .bsp-divider.dir-h::before { top:-10px; bottom:-10px; }
+}
+.tree-panel { display:flex; flex-direction:column; background-color:var(--surface); min-width:0; }
+.tree-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:4px 8px; padding:6px 10px; border-bottom:1px solid var(--line); background-color:var(--surface-alt); font-size:10px; letter-spacing:0.04em; text-transform:uppercase; color:var(--muted); }
+.tree-svg-box { padding:10px; flex:1; display:flex; align-items:center; justify-content:center; min-height:170px; min-width:0; }
+.tree-svg-box svg { width:100%; height:auto; max-height:280px; }
+.tree-node-btn { cursor:pointer; }
+.tree-node-btn:focus-visible rect { stroke:var(--accent-text); stroke-width:2; }
+.control-strip { display:flex; flex-direction:column; gap:8px; padding:10px; border-top:1px solid var(--line); background-color:var(--surface-alt); min-width:0; }
+.control-btns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); border-top:1px solid var(--line-strong); border-left:1px solid var(--line-strong); }
+.ctrl-btn { display:inline-flex; align-items:center; gap:6px; padding:8px 9px; font-size:11px; border-right:1px solid var(--line-strong); border-bottom:1px solid var(--line-strong); background-color:var(--surface); color:var(--ink); min-width:0; transition:border-color 0.1s ease,color 0.1s ease,background-color 0.1s ease; }
+.ctrl-btn:hover { color:var(--accent-text); }
+.ctrl-btn:last-child:nth-child(odd) { grid-column:1 / -1; }
+.ctrl-btn kbd { font-family:var(--mono); font-weight:700; color:var(--accent-text); }
+.focus-hint { font-size:10px; color:var(--muted); letter-spacing:0.02em; line-height:1.5; }
+@media (min-width:520px) {
+  .control-btns { grid-template-columns:repeat(5,minmax(0,1fr)); }
+  .ctrl-btn:last-child:nth-child(odd) { grid-column:auto; }
+}
+.telemetry-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1px; background-color:var(--line); border-bottom:1px solid var(--line); }
+.tele-cell { padding:14px 16px; background-color:var(--surface); min-width:0; }
+.tele-val { font-size:clamp(1.2rem,4.6vw,1.75rem); font-weight:600; letter-spacing:-0.025em; line-height:1.15; overflow-wrap:anywhere; }
+.tele-lbl { margin-top:3px; font-size:11px; color:var(--muted); line-height:1.35; }
+.section { border-bottom:1px solid var(--line); }
+.section-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px 12px; padding:11px 16px; background-color:var(--surface-alt); border-bottom:1px solid var(--line); }
+.section-kicker { font-size:11px; font-weight:600; letter-spacing:0.06em; text-transform:uppercase; }
+.section-kicker span { color:var(--accent-text); }
+.section-meta { font-size:10px; color:var(--muted); letter-spacing:0.03em; text-transform:uppercase; min-width:0; }
+.arch-diagram-wrap { padding:18px 16px; border-bottom:1px solid var(--line); background-color:var(--bg); }
+.arch-mobile { display:block; max-width:340px; margin:0 auto; }
+.arch-desktop { display:none; }
+.principles-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:1px; background-color:var(--line); }
+.principle-card { padding:16px; background-color:var(--surface); }
+.principle-title { font-size:13px; font-weight:600; margin-bottom:6px; letter-spacing:-0.01em; }
+.principle-body { font-size:13px; color:var(--muted); line-height:1.55; }
+.principle-body code { color:var(--ink); }
+.install-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:1px; background-color:var(--line); }
+.install-col { padding:16px; background-color:var(--surface); min-width:0; }
+.install-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; }
+.install-title { font-size:10px; font-weight:600; letter-spacing:0.05em; text-transform:uppercase; overflow-wrap:anywhere; }
+.copy-btn { font-size:9px; letter-spacing:0.04em; padding:3px 7px; border:1px solid var(--line-strong); color:var(--muted); background-color:var(--bg); flex-shrink:0; transition:background-color 0.1s ease,color 0.1s ease,border-color 0.1s ease; }
+.copy-btn:hover,.copy-btn.copied { background-color:var(--accent); color:var(--accent-ink); border-color:var(--accent); }
+.code-block { width:100%; max-width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; white-space:pre; padding:11px; border:1px solid var(--line); background-color:var(--bg); font-size:11px; line-height:1.55; color:var(--ink); }
+.install-note { padding:12px 16px; font-size:11px; color:var(--muted); border-top:1px solid var(--line); background-color:var(--surface); line-height:1.55; }
+.install-note a { color:var(--accent-text); text-decoration:underline; text-underline-offset:2px; }
+.eco-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:1px; background-color:var(--line); }
+.eco-card { display:flex; align-items:center; gap:12px; padding:14px 16px; background-color:var(--surface); min-width:0; }
+.eco-card[href]:hover { background-color:var(--surface-alt); }
+.eco-card.is-current { background-color:var(--surface-alt); }
+.eco-icon { width:38px; height:38px; flex:0 0 38px; }
+.eco-body { min-width:0; flex:1; }
+.eco-name { font-size:13px; font-weight:600; display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.eco-badge { font-size:9px; padding:1px 4px; border:1px solid var(--accent); color:var(--accent-text); text-transform:uppercase; letter-spacing:0.04em; }
+.eco-desc { font-size:12px; color:var(--muted); margin-top:2px; line-height:1.4; }
+.eco-arrow { font-size:9px; color:var(--muted); letter-spacing:0.04em; white-space:nowrap; flex-shrink:0; margin-left:auto; }
+.site-footer { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px 16px; padding:14px 16px; font-size:10px; color:var(--muted); letter-spacing:0.03em; }
+.site-footer a { color:var(--ink); text-decoration:underline; text-underline-offset:3px; }
+.site-footer a:hover { color:var(--accent-text); }
+@media (min-width:860px) {
+  .shell-bordered { border-left:1px solid var(--line); border-right:1px solid var(--line); }
+  .masthead-inner { padding:11px 24px; }
+  .masthead-nav { display:flex; }
+  .hero { padding:38px 24px 42px; }
+  .stage-body { grid-template-columns:minmax(0,7fr) minmax(0,3fr); }
+  .bsp-canvas-wrap { padding:12px; border-bottom:0; border-right:1px solid var(--line); }
+  .bsp-canvas { height:390px; }
+  .telemetry-grid { grid-template-columns:repeat(4,minmax(0,1fr)); }
+  .tele-cell { padding:18px 24px; }
+  .section-head { padding:12px 24px; }
+  .arch-diagram-wrap { padding:26px 24px; }
+  .arch-mobile { display:none; }
+  .arch-desktop { display:block; }
+  .principles-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .principle-card { padding:20px 24px; }
+  .install-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .install-col { padding:20px 24px; }
+  .install-note { padding:12px 24px; }
+  .eco-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .eco-card { padding:18px 24px; }
+  .site-footer { padding:16px 24px; }
+}
+@media (max-width:359px) {
+  .masthead-inner { padding:10px 12px; gap:8px; }
+  .brand-tag { display:none; }
+  .theme-opt { padding:4px 6px; }
+  .gh-link { padding:4px 6px; }
+  .hero { padding:20px 12px 24px; }
+  .menubar { padding:6px; gap:5px; }
+  .ws-btn { min-width:21px; padding:2px 6px; }
+  .menubar-right { gap:5px; }
+  .menubar-status { font-size:9.5px; }
+  .bsp-canvas-wrap { padding:8px; }
+  .tele-cell { padding:12px; }
+  .section-head,.arch-diagram-wrap,.principle-card,.install-col,.install-note,.eco-card,.site-footer { padding-left:12px; padding-right:12px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  html { scroll-behavior:auto; }
+  *,*::before,*::after { transition-duration:0.01ms !important; animation-duration:0.01ms !important; animation-iteration-count:1 !important; }
+  .bsp-tile.is-locked::after { animation:none !important; opacity:1; }
+}
+</style>
 </head>
 <body>
-  <header>
-    <div class="wrap nav">
-      <a class="brand" href="#">
-        <span class="brand-icon" aria-hidden="true"><span></span><span></span><span></span></span>
-        <span>bspm</span>
-        <span class="pill">v1.1.0</span>
-      </a>
-      <nav class="nav-links">
-        <a href="#features">Features</a>
-        <a href="#install">Install</a>
-        <a href="#cli">CLI</a>
-        <a class="keep" href="https://github.com/murkatimka/bspm" target="_blank" rel="noopener">GitHub ↗</a>
-      </nav>
-    </div>
-  </header>
-
-  <main class="wrap">
-    <div class="hero">
-      <div class="eyebrow">macOS · Pure C17 · Zero Dependencies</div>
-      <h1>Keyboard-driven tiling,<br>without the bloat.</h1>
-      <p class="lead">
-        A minimal Binary Space Partitioning and Master/Stack window manager for macOS.
-        Single-threaded <span class="inline-code">CFRunLoop</span> daemon using only Apple’s public frameworks — no SIP disabling, no private APIs, no built-in keylogger.
-      </p>
-      <div class="actions">
-        <a class="btn btn-primary" href="#install">Build from source</a>
-        <a class="btn" href="https://github.com/murkatimka/bspm" target="_blank" rel="noopener">View on GitHub</a>
-        <a class="btn" href="https://github.com/murkatimka/bspm/releases/tag/v1.1.0" target="_blank" rel="noopener">Release v1.1.0</a>
-      </div>
-      <div class="demo-frame">
-        <img src="https://raw.githubusercontent.com/murkatimka/bspm/main/assets/demo.svg?v=1.1.0" alt="bspm tiling window manager animation showing BSP splits, resizing, master layout, desktop switching, and drag snap-back">
-      </div>
-    </div>
-
-    <section id="features">
-      <h2>Design</h2>
-      <p class="sub">Small surface area, predictable behavior, nothing running that doesn’t need to.</p>
-
-      <div class="grid">
-        <div class="card">
-          <div class="card-kicker">01 · RUNTIME</div>
-          <h3>Pure C17, public frameworks only</h3>
-          <p>Links exclusively against <code>ApplicationServices</code>, <code>CoreFoundation</code>, and <code>CoreGraphics</code>. Event-driven with ~0% idle CPU and a tiny memory footprint.</p>
-        </div>
-        <div class="card">
-          <div class="card-kicker">02 · LAYOUTS</div>
-          <h3>BSP &amp; Master/Stack across 9 desktops</h3>
-          <p>Switch layouts on the fly, preselect splits, resize edges, balance ratios, toggle floating or pseudo-fullscreen, use 9 scratchpad slots, and park inactive windows with per-display padding and optional focus-follows-mouse.</p>
-        </div>
-        <div class="card">
-          <div class="card-kicker">03 · SECURITY</div>
-          <h3>Private socket &amp; atomic state</h3>
-          <p>Unix socket and state live in <code>~/Library/Application Support/bspm/</code> (<code>0700</code>/<code>0600</code>) with <code>O_NOFOLLOW</code> hardening and cross-reboot window matching.</p>
-        </div>
-        <div class="card">
-          <div class="card-kicker">04 · COMPOSABLE</div>
-          <h3>Bring your own hotkeys</h3>
-          <p>No keyboard interception inside the daemon. Pair <code>bspc</code> with <code>skhd</code> (or any hotkey daemon) and automate startup via <code>~/.config/bspm/bspmrc</code>.</p>
-        </div>
-      </div>
-
-      <div class="arch">
-        <div class="card">
-          <div class="arch-name">bspm</div>
-          <p>Event-driven C17 daemon managing per-desktop BSP trees and state persistence.</p>
-        </div>
-        <div class="card">
-          <div class="arch-name">bspc</div>
-          <p>Minimal C17 CLI client sending plain ASCII commands over the Unix domain socket.</p>
-        </div>
-        <div class="card">
-          <div class="arch-name">bspm-bar</div>
-          <p>Optional AppKit menu bar indicator for desktops, layout toggle, and status notices.</p>
-        </div>
-      </div>
-
-      <div class="note">
-        <strong>it's keyboard-driven dude!</strong> — Dragging a tiled window with the mouse snaps it back into its slot on release and briefly flashes a notice in <span class="inline-code">bspm-bar</span>. Floating windows remain freely draggable.
-      </div>
-    </section>
-
-    <section id="install">
-      <h2>Build &amp; Setup</h2>
-      <p class="sub">Requires macOS with Xcode Command Line Tools (<span class="inline-code">clang</span>, <span class="inline-code">make</span>) and Accessibility permission for <span class="inline-code">bspm</span>.</p>
-
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>zsh — clone, build, test</span>
-          <button class="copy-btn" data-copy="code-build">copy</button>
-        </div>
-        <pre id="code-build">git clone https://github.com/murkatimka/bspm.git
+<header class="masthead">
+<div class="shell masthead-inner">
+<a href="#playground" class="brand" aria-label="bspm — back to simulator">
+<svg class="brand-icon" viewBox="0 0 512 512" aria-hidden="true">
+<rect x="50" y="50" width="412" height="412" rx="92" fill="#F2F1EC" stroke="#D2D0C6" stroke-width="1.5"/>
+<rect x="114" y="126" width="134" height="260" fill="#141413"/>
+<rect x="269" y="131" width="124" height="114" fill="none" stroke="#141413" stroke-width="10"/>
+<rect x="269" y="269" width="50" height="112" fill="none" stroke="#A8A69D" stroke-width="10"/>
+<rect x="336" y="264" width="62" height="122" fill="#2563EB"/>
+<line x1="250" y1="256" x2="262" y2="256" stroke="#141413" stroke-width="2" opacity="0.45"/>
+<line x1="256" y1="250" x2="256" y2="262" stroke="#141413" stroke-width="2" opacity="0.45"/>
+</svg>
+<span class="brand-wordmark mono">bspm</span>
+<span class="brand-tag mono" data-text="version">v1.1.0</span>
+</a>
+<nav class="masthead-nav mono" aria-label="Primary">
+<a href="#playground">Playground</a>
+<a href="#architecture">Architecture</a>
+<a href="#install">Install</a>
+</nav>
+<div class="masthead-right mono">
+<div class="theme-switch" role="group" aria-label="Theme">
+<button type="button" class="theme-opt active" data-set-theme="graphite" aria-pressed="true" aria-label="Graphite dark theme">Graphite</button>
+<button type="button" class="theme-opt" data-set-theme="paper" aria-pressed="false" aria-label="Paper light theme">Paper</button>
+</div>
+<a class="gh-link" data-link="github" href="https://github.com/murkatimka/bspm" target="_blank" rel="noopener">GitHub</a>
+</div>
+</div>
+</header>
+<main id="top" class="shell shell-bordered">
+<section id="playground" class="hero">
+<div class="hero-head">
+<p class="hero-kicker mono"><span>BSP</span> + Master/Stack · 9 desktops · Unix socket IPC</p>
+<h1 class="hero-title">Binary space partitioning for macOS.</h1>
+<p class="hero-sub">Single-threaded <span data-text="language">C17</span> tiling window manager. BSP and Master/Stack layouts across 9 virtual desktops, driven by <code>bspc</code> over a Unix domain socket. No SIP disable, no private frameworks.</p>
+<div class="hero-actions mono">
+<a class="btn btn-primary" href="#install">Build from source</a>
+<a class="btn" data-link="releases" href="https://github.com/murkatimka/bspm/releases" target="_blank" rel="noopener">Release <span data-text="version">v1.1.0</span></a>
+</div>
+</div>
+<div class="stage-frame mono" id="bspStage">
+<div class="menubar">
+<div class="ws-tabs" role="tablist" aria-label="Workspaces">
+<button type="button" class="ws-btn active" role="tab" aria-selected="true" aria-controls="bspCanvas" aria-label="Workspace 1" data-ws="0">1</button>
+<button type="button" class="ws-btn" role="tab" aria-selected="false" aria-controls="bspCanvas" aria-label="Workspace 2" data-ws="1">2</button>
+<button type="button" class="ws-btn" role="tab" aria-selected="false" aria-controls="bspCanvas" aria-label="Workspace 3" data-ws="2">3</button>
+</div>
+<div class="menubar-right">
+<span id="stageTelemetry" class="menubar-status" role="status" aria-live="polite" aria-atomic="true">3 tiles · WS 1</span>
+<span class="mini-icon-wrap" title="Live menu bar icon">
+<svg id="liveMiniIcon" viewBox="0 0 16 16" shape-rendering="crispEdges" role="img" aria-label="Live workspace layout"></svg>
+</span>
+</div>
+</div>
+<div class="stage-body">
+<div class="bsp-canvas-wrap">
+<div class="bsp-canvas" id="bspCanvas" role="group" aria-label="Interactive BSP workspace. Drag dividers to resize; click tiles to focus; drag a tile to test snap-back."></div>
+</div>
+<aside class="tree-panel" aria-label="Live binary tree inspector">
+<div class="tree-head">
+<span>BSP Tree</span>
+<span>Leaf focuses · Split rotates</span>
+</div>
+<div class="tree-svg-box">
+<svg id="treeSvg" viewBox="0 0 300 220" role="group" aria-label="Live binary space partitioning tree"></svg>
+</div>
+</aside>
+</div>
+<div class="control-strip">
+<div class="control-btns">
+<button type="button" class="ctrl-btn" data-cmd="new" aria-label="Split focused window (N)"><kbd>N</kbd> Split</button>
+<button type="button" class="ctrl-btn" data-cmd="rotate" aria-label="Rotate parent split 90 degrees (R)"><kbd>R</kbd> Rotate</button>
+<button type="button" class="ctrl-btn" data-cmd="flip" aria-label="Flip split orientation (S)"><kbd>S</kbd> Flip</button>
+<button type="button" class="ctrl-btn" data-cmd="balance" aria-label="Balance split ratios (B)"><kbd>B</kbd> Balance</button>
+<button type="button" class="ctrl-btn" data-cmd="close" aria-label="Close focused window (X)"><kbd>X</kbd> Close</button>
+</div>
+<div class="focus-hint">H J K L focus · 1–3 workspace · Drag dividers to resize · Drag a tile for menu-bar snap-back</div>
+</div>
+</div>
+</section>
+<section class="telemetry-grid mono" aria-label="Verified bspm facts">
+<div class="tele-cell">
+<div class="tele-val">9</div>
+<div class="tele-lbl">Virtual desktops (1–9)</div>
+</div>
+<div class="tele-cell">
+<div class="tele-val">2</div>
+<div class="tele-lbl">Layouts · BSP + Master/Stack</div>
+</div>
+<div class="tele-cell">
+<div class="tele-val">0</div>
+<div class="tele-lbl">External dependencies</div>
+</div>
+<div class="tele-cell">
+<div class="tele-val">No SIP</div>
+<div class="tele-lbl">Standard Accessibility API</div>
+</div>
+</section>
+<section id="architecture" class="section">
+<div class="section-head mono">
+<div class="section-kicker"><span>01</span> / ARCHITECTURE</div>
+<div class="section-meta">Event-driven C17 pipeline · CFRunLoopRun</div>
+</div>
+<div class="arch-diagram-wrap">
+<svg class="arch-mobile" viewBox="0 0 320 340" role="img" aria-label="bspm vertical architecture pipeline: skhd hotkeys, bspc CLI, bspm daemon, AXUIElement commit and bspm-bar">
+<rect x="10" y="8" width="300" height="64" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1"/>
+<rect x="10" y="8" width="4" height="64" fill="var(--accent)"/>
+<text x="26" y="29" font-size="11" font-weight="700" fill="var(--ink)">01 · skhd Hotkeys (external)</text>
+<text x="26" y="46" font-size="9.5" fill="var(--muted)">Physical hotkeys call bspc</text>
+<text x="26" y="59" font-size="9.5" fill="var(--muted)">No keyboard capture in bspm</text>
+<line x1="160" y1="72" x2="160" y2="86" stroke="var(--accent)" stroke-width="1.5"/>
+<polygon points="155,82 165,82 160,92" fill="var(--accent)"/>
+<rect x="10" y="94" width="300" height="64" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1"/>
+<rect x="10" y="94" width="4" height="64" fill="var(--ink)"/>
+<text x="26" y="115" font-size="11" font-weight="700" fill="var(--ink)">02 · bspc CLI</text>
+<text x="26" y="132" font-size="9.5" fill="var(--muted)">AF_UNIX stream socket</text>
+<text x="26" y="145" font-size="9.5" fill="var(--muted)">~/Library/Application Support/bspm</text>
+<line x1="160" y1="158" x2="160" y2="172" stroke="var(--accent)" stroke-width="1.5"/>
+<polygon points="155,168 165,168 160,178" fill="var(--accent)"/>
+<rect x="10" y="180" width="300" height="64" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1"/>
+<rect x="10" y="180" width="4" height="64" fill="var(--ink)"/>
+<text x="26" y="201" font-size="11" font-weight="700" fill="var(--ink)">03 · bspm Daemon (C17)</text>
+<text x="26" y="218" font-size="9.5" fill="var(--muted)">Single-threaded CFRunLoopRun</text>
+<text x="26" y="231" font-size="9.5" fill="var(--muted)">Per-desktop BSP + Master trees</text>
+<line x1="160" y1="244" x2="160" y2="258" stroke="var(--accent)" stroke-width="1.5"/>
+<polygon points="155,254 165,254 160,264" fill="var(--accent)"/>
+<rect x="10" y="266" width="300" height="64" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1"/>
+<rect x="10" y="266" width="4" height="64" fill="var(--muted)"/>
+<text x="26" y="287" font-size="11" font-weight="700" fill="var(--ink)">04 · AXUIElement + bspm-bar</text>
+<text x="26" y="304" font-size="9.5" fill="var(--muted)">Accessibility API commit</text>
+<text x="26" y="317" font-size="9.5" fill="var(--muted)">bar subscribes over socket</text>
+</svg>
+<svg class="arch-desktop" viewBox="0 0 900 170" role="img" aria-label="bspm horizontal architecture pipeline: skhd hotkeys, bspc CLI, bspm daemon, AXUIElement commit and bspm-bar">
+<rect x="1" y="28" width="198" height="114" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1"/>
+<rect x="1" y="28" width="198" height="3" fill="var(--accent)"/>
+<text x="16" y="54" font-size="10" font-weight="700" fill="var(--accent-text)">01 // HOTKEYS</text>
+<text x="16" y="78" font-size="12" font-weight="600" fill="var(--ink)">skhd (external)</text>
+<text x="16" y="100" font-size="10" fill="var(--muted)">Physical hotkeys call bspc</text>
+<text x="16" y="116" font-size="10" fill="var(--muted)">No keylogger in bspm</text>
+<line x1="199" y1="85" x2="227" y2="85" stroke="var(--accent)" stroke-width="1.5"/>
+<polygon points="224,80 224,90 232,85" fill="var(--accent)"/>
+<rect x="235" y="28" width="198" height="114" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1"/>
+<rect x="235" y="28" width="198" height="3" fill="var(--ink)"/>
+<text x="250" y="54" font-size="10" font-weight="700" fill="var(--muted)">02 // CLIENT</text>
+<text x="250" y="78" font-size="12" font-weight="600" fill="var(--ink)">bspc CLI</text>
+<text x="250" y="100" font-size="10" fill="var(--muted)">Plain ASCII command</text>
+<text x="250" y="116" font-size="10" fill="var(--muted)">AF_UNIX SOCK_STREAM</text>
+<line x1="433" y1="85" x2="461" y2="85" stroke="var(--accent)" stroke-width="1.5"/>
+<polygon points="458,80 458,90 466,85" fill="var(--accent)"/>
+<rect x="469" y="28" width="198" height="114" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1"/>
+<rect x="469" y="28" width="198" height="3" fill="var(--ink)"/>
+<text x="484" y="54" font-size="10" font-weight="700" fill="var(--muted)">03 // DAEMON</text>
+<text x="484" y="78" font-size="12" font-weight="600" fill="var(--ink)">bspm (C17)</text>
+<text x="484" y="100" font-size="10" fill="var(--muted)">Single-threaded CFRunLoop</text>
+<text x="484" y="116" font-size="10" fill="var(--muted)">BSP + Master/Stack solver</text>
+<line x1="667" y1="85" x2="695" y2="85" stroke="var(--accent)" stroke-width="1.5"/>
+<polygon points="692,80 692,90 700,85" fill="var(--accent)"/>
+<rect x="703" y="28" width="196" height="114" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1"/>
+<rect x="703" y="28" width="196" height="3" fill="var(--muted)"/>
+<text x="718" y="54" font-size="10" font-weight="700" fill="var(--muted)">04 // COMMIT</text>
+<text x="718" y="78" font-size="12" font-weight="600" fill="var(--ink)">AXUIElement Commit</text>
+<text x="718" y="100" font-size="10" fill="var(--muted)">Accessibility API framing</text>
+<text x="718" y="116" font-size="10" fill="var(--muted)">bspm-bar via subscribe</text>
+</svg>
+<!-- Screenshot slot: once a real capture exists in docs/assets/, replace this comment with
+<figure class="shot-frame"><img src="assets/bspm-desktop.png" alt="bspm tiling three windows on macOS"></figure> -->
+</div>
+<div class="principles-grid">
+<article class="principle-card">
+<h2 class="principle-title">Deterministic Geometry</h2>
+<p class="principle-body">Every tiled window is a leaf in a per-desktop binary tree. Splits, rotations, flips, edge resizes, balance, and Master/Stack ratios apply through <code>bspc</code> with predictable geometry.</p>
+</article>
+<article class="principle-card">
+<h2 class="principle-title">Zero System Intrusion</h2>
+<p class="principle-body">Links only against public <code>ApplicationServices</code>, <code>CoreFoundation</code>, and <code>CoreGraphics</code> frameworks. No SIP disable, no private APIs, no built-in keyboard capture. Accessibility permission is required for <code>bspm</code>.</p>
+</article>
+<article class="principle-card">
+<h2 class="principle-title">Three Binaries · One Socket</h2>
+<p class="principle-body"><code>bspm</code> daemon, <code>bspc</code> CLI, and optional AppKit <code>bspm-bar</code>. Startup script lives at <code>~/.config/bspm/bspmrc</code>; socket and atomic state live under <code>~/Library/Application Support/bspm/</code> (0700 dir, 0600 files). Override the socket with <code>BSPM_SOCKET</code>.</p>
+</article>
+</div>
+</section>
+<section id="install" class="section">
+<div class="section-head mono">
+<div class="section-kicker"><span>02</span> / INSTALL &amp; CONFIG</div>
+<div class="section-meta"><span data-text="macosMin">macOS + Xcode CLT</span> · <span data-text="arch">host-native clang</span> · <span data-text="license">MIT</span></div>
+</div>
+<div class="install-grid">
+<div class="install-col">
+<div class="install-head mono">
+<span class="install-title">Build from Source</span>
+<button type="button" class="copy-btn" data-copy="code-install" aria-label="Copy build commands">COPY</button>
+</div><pre class="code-block mono" id="code-install">git clone https://github.com/murkatimka/bspm
 cd bspm
-make && make test
-sudo ln -sfn "$PWD/bspc" /usr/local/bin/bspc</pre>
-      </div>
-
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>~/.config/bspm/bspmrc — optional startup script (chmod +x)</span>
-          <button class="copy-btn" data-copy="code-rc">copy</button>
-        </div>
-        <pre id="code-rc"><span class="cm">#!/bin/sh</span>
+make &amp;&amp; make test
+sudo ln -sfn "$PWD/bspc" /usr/local/bin/bspc</pre></div>
+<div class="install-col">
+<div class="install-head mono">
+<span class="install-title">~/.config/bspm/bspmrc</span>
+<button type="button" class="copy-btn" data-copy="code-config" aria-label="Copy startup script">COPY</button>
+</div><pre class="code-block mono" id="code-config">#!/bin/sh
 bspc config layout bsp
 bspc config window_gap 8
 bspc config top_padding 0
 bspc config split_ratio 0.5
 bspc config park_corner bottom-right
-bspc rule -a "System Settings" state=floating</pre>
-      </div>
-
-      <div class="code-wrap">
-        <div class="code-head">
-          <span>~/.skhdrc — sample keybindings (with skhd)</span>
-          <button class="copy-btn" data-copy="code-skhd">copy</button>
-        </div>
-        <pre id="code-skhd"><span class="cm"># focus &amp; swap</span>
+bspc rule -a "System Settings" state=floating</pre></div>
+<div class="install-col">
+<div class="install-head mono">
+<span class="install-title">~/.skhdrc</span>
+<button type="button" class="copy-btn" data-copy="code-skhd" aria-label="Copy sample skhd bindings">COPY</button>
+</div><pre class="code-block mono" id="code-skhd"># excerpt from examples/skhdrc.example
 alt - h : bspc node -f west
 alt - j : bspc node -f south
 alt - k : bspc node -f north
 alt - l : bspc node -f east
 alt + shift - h : bspc node -s west
-alt + shift - j : bspc node -s south
-alt + shift - k : bspc node -s north
-alt + shift - l : bspc node -s east
-
-<span class="cm"># resize, rotate, floating, layout</span>
-alt + ctrl - h  : bspc node -z left -20 0
-alt + ctrl - l  : bspc node -z right 20 0
-alt - r         : bspc node -R 90
-alt - t         : bspc node -t tiled
-alt + shift - t : bspc node -t floating
-alt - b         : bspc config layout bsp
-alt - m         : bspc config layout master
-
-<span class="cm"># desktops (1..9 in examples/skhdrc.example)</span>
-alt - 1         : bspc desktop -f 1
-alt - 2         : bspc desktop -f 2
-alt + shift - 1 : bspc node -d 1
-alt + shift - 2 : bspc node -d 2</pre>
-      </div>
-
-      <p class="sub" style="margin-bottom:0">
-        Full <a href="https://github.com/murkatimka/bspm/blob/main/examples/skhdrc.example" target="_blank" rel="noopener" style="color:var(--accent)">skhdrc.example</a> and <span class="inline-code">launchd</span> plist templates are included in
-        <a href="https://github.com/murkatimka/bspm/tree/main/examples" target="_blank" rel="noopener" style="color:var(--accent)">examples/</a>.
-      </p>
-    </section>
-
-    <section id="cli">
-      <h2>CLI Reference</h2>
-      <p class="sub">Everything is controlled through <span class="inline-code">bspc</span>.</p>
-
-      <div class="tabs" role="tablist">
-        <button class="tab active" role="tab" data-tab="windows">Windows &amp; Desktops</button>
-        <button class="tab" role="tab" data-tab="config">Configuration</button>
-        <button class="tab" role="tab" data-tab="rules">Rules &amp; Queries</button>
-      </div>
-
-            <div class="panel active" id="tab-windows">
-        <table class="cli-table">
-          <tr><td>bspc desktop -f &lt;1..9|last&gt;</td><td>Focus virtual desktop</td></tr>
-          <tr><td>bspc node -f &lt;north|south|east|west&gt;</td><td>Focus window in direction</td></tr>
-          <tr><td>bspc node -s &lt;north|south|east|west&gt;</td><td>Swap focused window in direction</td></tr>
-          <tr><td>bspc node -z &lt;top|bottom|left|right&gt; &lt;dx&gt; &lt;dy&gt;</td><td>Resize focused window edge</td></tr>
-          <tr><td>bspc node -R &lt;90|180|270&gt;</td><td>Rotate parent subtree</td></tr>
-          <tr><td>bspc node -F &lt;horizontal|vertical&gt;</td><td>Flip parent subtree</td></tr>
-          <tr><td>bspc node -B</td><td>Balance split ratios / reset master ratio</td></tr>
-          <tr><td>bspc node -p &lt;north|south|east|west|cancel&gt;</td><td>Preselect split direction</td></tr>
-          <tr><td>bspc node -t &lt;tiled|floating|fullscreen|monocle|toggle-*&gt;</td><td>Set or toggle window state (~floating, toggle-fullscreen, etc.)</td></tr>
-          <tr><td>bspc node -d &lt;1..9|last&gt;</td><td>Move window to desktop</td></tr>
-          <tr><td>bspc node -c</td><td>Close focused window</td></tr>
-          <tr><td>bspc scratchpad &lt;mark|toggle|unmark&gt; [1..9]</td><td>Manage 9 scratchpad slots</td></tr>
-          <tr><td>bspc scratchpad list</td><td>List scratchpad slots and status</td></tr>
-          <tr><td>bspc wm -r</td><td>Reconfigure displays and retile</td></tr>
-          <tr><td>bspc wm --reload</td><td>Reload configuration</td></tr>
-        </table>
-      </div>
-
-            <div class="panel" id="tab-config">
-        <table class="cli-table">
-          <tr><td>bspc config layout &lt;bsp|master&gt;</td><td>Switch active desktop layout</td></tr>
-          <tr><td>bspc config window_gap &lt;px&gt;</td><td>Gap between tiled windows</td></tr>
-          <tr><td>bspc config top_padding &lt;px&gt;</td><td>Default top screen padding</td></tr>
-          <tr><td>bspc config top_padding_builtin &lt;px|default|reset&gt;</td><td>Top padding on built-in display</td></tr>
-          <tr><td>bspc config top_padding_external &lt;px|default|reset&gt;</td><td>Top padding on external display</td></tr>
-          <tr><td>bspc config focus_follows_mouse &lt;on|off|toggle&gt;</td><td>Focus window under cursor</td></tr>
-          <tr><td>bspc config split_ratio &lt;ratio&gt;</td><td>Default BSP split ratio</td></tr>
-          <tr><td>bspc config master_ratio &lt;ratio&gt;</td><td>Master area ratio (master layout)</td></tr>
-          <tr><td>bspc config park_corner [corner]</td><td>bottom-right · bottom-left · outer-right · outer-left</td></tr>
-          <tr><td>bspc config park_display [0..16]</td><td>0 (main display) or active display index</td></tr>
-        </table>
-      </div>
-
-            <div class="panel" id="tab-rules">
-        <table class="cli-table">
-          <tr><td>bspc rule -a &lt;target&gt; [state=...] [desktop=1..9] [title=...]</td><td>Add window rule (app name or bundle ID)</td></tr>
-          <tr><td>bspc rule -r &lt;target|all&gt;</td><td>Remove rule(s)</td></tr>
-          <tr><td>bspc rule -l</td><td>List active rules</td></tr>
-          <tr><td>bspc query -d | -D | -s</td><td>Print active desktop, counts, or full status</td></tr>
-          <tr><td>bspc subscribe</td><td>Stream live status and warning events</td></tr>
-          <tr><td>bspc quit</td><td>Stop bspm daemon</td></tr>
-        </table>
-      </div>
-    </section>
-
-    <footer>
-      <div>bspm · MIT License</div>
-      <div>
-        <a href="https://github.com/murkatimka/bspm" target="_blank" rel="noopener">Source</a> ·
-        <a href="https://github.com/murkatimka/bspm/blob/main/LICENSE" target="_blank" rel="noopener">License</a> ·
-        <a href="https://github.com/murkatimka/bspm/releases" target="_blank" rel="noopener">Releases</a>
-      </div>
-    </footer>
-  </main>
-
-  <script>
-    document.querySelectorAll('.tab').forEach(btn => {
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-        document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-        btn.classList.add('active');
-        document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
-      });
-    });
-
-    document.querySelectorAll('.copy-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const text = document.getElementById(btn.dataset.copy).innerText;
-        try {
-          await navigator.clipboard.writeText(text);
-          btn.textContent = 'copied';
-          btn.classList.add('copied');
-          setTimeout(() => {
-            btn.textContent = 'copy';
-            btn.classList.remove('copied');
-          }, 1400);
-        } catch (_) {}
-      });
-    });
-  </script>
-</body>
-</html>
+alt - r : bspc node -R 90
+alt - b : bspc config layout bsp
+alt - 1 : bspc desktop -f 1</pre></div>
+</div>
+<p class="install-note mono">Requires macOS with Xcode Command Line Tools (<code>clang</code>, <code>make</code>) and Accessibility permission for <code>bspm</code> in System Settings → Privacy &amp; Security → Accessibility. Full <a data-link="skhdrc" href="https://github.com/murkatimka/bspm/blob/main/examples/skhdrc.example" target="_blank" rel="noopener">skhdrc.example</a> and launchd templates live in <a data-link="examples" href="https://github.com/murkatimka/bspm/tree/main/examples" target="_blank" rel="noopener">examples/</a>.</p>
+</section>
+<section class="section" aria-label="Native macOS Ecosystem">
+<div class="section-head mono">
+<div class="section-kicker"><span>03</span> / INSTRUMENT FAMILY</div>
+<div class="section-meta">Native macOS toolchain</div>
+</div>
+<div class="eco-grid">
+<div class="eco-card is-current">
+<svg class="eco-icon" viewBox="0 0 512 512" aria-hidden="true">
+<rect x="50" y="50" width="412" height="412" rx="92" fill="#F2F1EC" stroke="#D2D0C6" stroke-width="1.5"/>
+<rect x="114" y="126" width="134" height="260" fill="#141413"/>
+<rect x="269" y="131" width="124" height="114" fill="none" stroke="#141413" stroke-width="10"/>
+<rect x="269" y="269" width="50" height="112" fill="none" stroke="#A8A69D" stroke-width="10"/>
+<rect x="336" y="264" width="62" height="122" fill="#2563EB"/>
+</svg>
+<div class="eco-body">
+<div class="eco-name">bspm <span class="eco-badge mono">Active</span></div>
+<div class="eco-desc">BSP tiling window manager · C17 daemon + optional AppKit bar.</div>
+</div>
+<span class="eco-arrow mono">CURRENT</span>
+</div>
+<a class="eco-card" data-link="hykl" href="https://github.com/murkatimka/hykl" target="_blank" rel="noopener">
+<svg class="eco-icon" viewBox="0 0 512 512" aria-hidden="true">
+<rect x="50" y="50" width="412" height="412" rx="92" fill="#F2F1EC" stroke="#D2D0C6" stroke-width="1.5"/>
+<rect x="114" y="126" width="46" height="260" fill="#141413"/>
+<rect x="352" y="126" width="46" height="260" fill="#141413"/>
+<rect x="255" y="126" width="2" height="260" fill="#C7C5BB"/>
+<rect x="114" y="234" width="141" height="44" fill="#141413"/>
+<rect x="257" y="234" width="141" height="44" fill="#D92D20"/>
+<rect x="176" y="148" width="60" height="6" fill="#A8A69D"/>
+<rect x="176" y="168" width="42" height="6" fill="#A8A69D"/>
+<rect x="176" y="338" width="54" height="6" fill="#A8A69D"/>
+<rect x="176" y="358" width="36" height="6" fill="#A8A69D"/>
+<rect x="276" y="148" width="56" height="6" fill="#A8A69D"/>
+<rect x="276" y="168" width="44" height="6" fill="#A8A69D"/>
+<rect x="276" y="338" width="48" height="6" fill="#A8A69D"/>
+<rect x="276" y="358" width="60" height="6" fill="#A8A69D"/>
+<circle cx="375" cy="96" r="5" fill="#141413" opacity="0.25"/>
+</svg>
+<div class="eco-body">
+<div class="eco-name">Hykl</div>
+<div class="eco-desc">Dual-pane native file manager · C17 + AppKit.</div>
+</div>
+<span class="eco-arrow mono">GITHUB →</span>
+</a>
+<a class="eco-card" data-link="spirk" href="https://github.com/murkatimka" target="_blank" rel="noopener">
+<svg class="eco-icon" viewBox="0 0 512 512" aria-hidden="true">
+<rect x="50" y="50" width="412" height="412" rx="92" fill="none" stroke="#A8A69D" stroke-width="6" stroke-dasharray="18 14"/>
+<rect x="122" y="234" width="268" height="44" fill="none" stroke="#A8A69D" stroke-width="6"/>
+<rect x="142" y="248" width="16" height="16" fill="#A8A69D"/>
+</svg>
+<div class="eco-body">
+<div class="eco-name">Spirk</div>
+<div class="eco-desc">Keyboard launcher · In development.</div>
+</div>
+<span class="eco-arrow mono">SOON →</span>
+</a>
+</div>
+</section>
+</main>
+<footer class="shell site-footer mono">
+<div>BSPM <span data-text="version">v1.1.0</span> · NATIVE MACOS WINDOW MANAGER · <span data-text="license">MIT</span> LICENSE</div>
+<div>
+<a data-link="github" href="https://github.com/murkatimka/bspm" target="_blank" rel="noopener">GitHub</a> ·
+<a data-link="releases" href="https://github.com/murkatimka/bspm/releases" target="_blank" rel="noopener">Releases</a> ·
+<a data-link="issues" href="https://github.com/murkatimka/bspm/issues" target="_blank" rel="noopener">Issues</a>
+</div>
+</footer>
+<script>(function () {
+'use strict';
+// 1. Centralized links, release metadata, and config
+const BSPM_CONFIG = {
+github:   'https://github.com/murkatimka/bspm',
+releases: 'https://github.com/murkatimka/bspm/releases',
+issues:   'https://github.com/murkatimka/bspm/issues',
+hykl:     'https://github.com/murkatimka/hykl',
+spirk:    'https://github.com/murkatimka', // TODO: replace with Spirk project URL when public
+suite:    'https://murkatimka.github.io/', // TODO: unified Hykl / bspm / Spirk hub URL
+skhdrc:   'https://github.com/murkatimka/bspm/blob/main/examples/skhdrc.example',
+examples: 'https://github.com/murkatimka/bspm/tree/main/examples',
+version:  'v1.1.0',
+macosMin: 'macOS + Xcode CLT', // README declares no minimum macOS release
+arch:     'host-native clang', // Makefile compiles for host architecture
+license:  'MIT',
+language: 'C17'
+};
+// Link + metadata hydration
+document.querySelectorAll('[data-link]').forEach((el) => {
+const url = BSPM_CONFIG[el.getAttribute('data-link')];
+if (url) el.setAttribute('href', url);
+});
+document.querySelectorAll('[data-text]').forEach((el) => {
+const key = el.getAttribute('data-text');
+if (Object.prototype.hasOwnProperty.call(BSPM_CONFIG, key)) {
+el.textContent = BSPM_CONFIG[key];
+}
+});
+// 2. Graphite / Paper theme toggle (Graphite default)
+const themeBtns = Array.from(document.querySelectorAll('[data-set-theme]'));
+function setTheme(theme) {
+document.documentElement.setAttribute('data-theme', theme);
+themeBtns.forEach((btn) => {
+const active = btn.getAttribute('data-set-theme') === theme;
+btn.classList.toggle('active', active);
+btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+});
+}
+themeBtns.forEach((btn) => {
+btn.addEventListener('click', () => setTheme(btn.getAttribute('data-set-theme')));
+});
+setTheme('graphite');
+// 3. BSP model and 3 independent workspaces
+let nextNodeId = 100;
+const APP_POOL = [
+{ app: 'ghostty', meta: '~/src/bspm', lines: [72, 48, 84, 36] },
+{ app: 'nvim', meta: 'src/tree.c', lines: [64, 88, 52, 76, 40] },
+{ app: 'hykl', meta: '~/src/hykl', lines: [80, 62, 70, 58] },
+{ app: 'arc', meta: 'localhost:8080', lines: [90, 44, 68] },
+{ app: 'notes', meta: 'spec.md', lines: [55, 78, 60, 45] },
+{ app: 'lldb', meta: 'pid 4821', lines: [66, 52, 82] }
+];
+let poolCursor = 0;
+function makeLeaf(app, meta, lines) {
+return {
+id: 'n' + (nextNodeId++),
+type: 'leaf',
+app: app,
+meta: meta,
+lines: lines || [70, 50, 82, 42]
+};
+}
+function makeSplit(dir, ratio, left, right) {
+return {
+id: 's' + (nextNodeId++),
+type: 'split',
+dir: dir,
+ratio: ratio,
+left: left,
+right: right
+};
+}
+const workspaces = [
+{
+root: makeSplit(
+'v',
+0.54,
+makeLeaf('ghostty', '~/src/bspm', [74, 52, 86, 40, 62]),
+makeSplit(
+'h',
+0.52,
+makeLeaf('nvim', 'src/tree.c', [64, 88, 50, 72]),
+makeLeaf('hykl', '~/src/hykl', [82, 60, 74])
+)
+),
+focusedId: null
+},
+{
+root: makeSplit(
+'v',
+0.62,
+makeLeaf('arc', 'developer.apple.com', [88, 54, 76, 48, 66]),
+makeLeaf('notes', 'ax_api.md', [62, 80, 46, 70])
+),
+focusedId: null
+},
+{
+root: makeSplit(
+'v',
+0.50,
+makeLeaf('ghostty', 'zsh · arm64', [68, 44, 78, 56]),
+makeLeaf('htop', 'pid 4821', [84, 72, 64, 52])
+),
+focusedId: null
+}
+];
+function getLeaves(node, acc) {
+if (!acc) acc = [];
+if (!node) return acc;
+if (node.type === 'leaf') {
+acc.push(node);
+} else {
+getLeaves(node.left, acc);
+getLeaves(node.right, acc);
+}
+return acc;
+}
+workspaces.forEach((ws) => {
+const leaves = getLeaves(ws.root);
+ws.focusedId = leaves[0] ? leaves[0].id : null;
+});
+let activeWsIndex = 0;
+function currentWs() {
+return workspaces[activeWsIndex];
+}
+function findNode(root, id, parent) {
+if (!root) return null;
+if (root.id === id) return { node: root, parent: parent || null };
+if (root.type === 'split') {
+return findNode(root.left, id, root) || findNode(root.right, id, root);
+}
+return null;
+}
+// 4. Layout solver
+const GAP = 8;
+function solveLayout(node, rect, leavesOut, dividersOut) {
+if (node.type === 'leaf') {
+leavesOut.push({ node: node, rect: rect });
+return;
+}
+if (node.dir === 'v') {
+const usableW = Math.max(0, rect.w - GAP);
+const leftW = usableW * node.ratio;
+const rightW = usableW - leftW;
+const leftRect = { x: rect.x, y: rect.y, w: leftW, h: rect.h };
+const rightRect = { x: rect.x + leftW + GAP, y: rect.y, w: rightW, h: rect.h };
+dividersOut.push({
+node: node,
+parentRect: rect,
+x: rect.x + leftW,
+y: rect.y,
+w: GAP,
+h: rect.h
+});
+solveLayout(node.left, leftRect, leavesOut, dividersOut);
+solveLayout(node.right, rightRect, leavesOut, dividersOut);
+} else {
+const usableH = Math.max(0, rect.h - GAP);
+const topH = usableH * node.ratio;
+const botH = usableH - topH;
+const topRect = { x: rect.x, y: rect.y, w: rect.w, h: topH };
+const botRect = { x: rect.x, y: rect.y + topH + GAP, w: rect.w, h: botH };
+dividersOut.push({
+node: node,
+parentRect: rect,
+x: rect.x,
+y: rect.y + topH,
+w: rect.w,
+h: GAP
+});
+solveLayout(node.left, topRect, leavesOut, dividersOut);
+solveLayout(node.right, botRect, leavesOut, dividersOut);
+}
+}
+// 5. Renderers: canvas, 16x16 menu-bar icon, tree inspector, status
+const canvasEl = document.getElementById('bspCanvas');
+const miniIconSvg = document.getElementById('liveMiniIcon');
+const treeSvg = document.getElementById('treeSvg');
+const statusEl = document.getElementById('stageTelemetry');
+const wsBtns = Array.from(document.querySelectorAll('[data-ws]'));
+let lastSolvedLeaves = [];
+let lastCanvasW = 0;
+let lastCanvasH = 0;
+const DRAG_WARNING = "it's keyboard-driven dude!";
+const DRAG_WARNING_MS = 2200;
+let warningTimer = 0;
+let warningActive = false;
+function updateStatus() {
+if (warningActive) return;
+const count = lastSolvedLeaves.length;
+statusEl.textContent = count + (count === 1 ? ' tile' : ' tiles') + ' · WS ' + (activeWsIndex + 1);
+}
+function showDragWarning() {
+if (warningTimer) clearTimeout(warningTimer);
+warningActive = true;
+statusEl.textContent = DRAG_WARNING;
+statusEl.classList.add('is-warning');
+warningTimer = setTimeout(() => {
+warningTimer = 0;
+warningActive = false;
+statusEl.classList.remove('is-warning');
+updateStatus();
+}, DRAG_WARNING_MS);
+}
+function renderMiniIcon(leaves, canvasW, canvasH, focusedId) {
+const sx = 16 / Math.max(1, canvasW);
+const sy = 16 / Math.max(1, canvasH);
+miniIconSvg.innerHTML = leaves.map((item) => {
+const rx = (item.rect.x * sx).toFixed(2);
+const ry = (item.rect.y * sy).toFixed(2);
+const rw = Math.max(1.2, item.rect.w * sx - 0.6).toFixed(2);
+const rh = Math.max(1.2, item.rect.h * sy - 0.6).toFixed(2);
+const isFocus = item.node.id === focusedId;
+const fill = isFocus ? 'var(--accent)' : 'var(--ink)';
+const opacity = isFocus ? '1' : '0.35';
+return '<rect x="' + rx + '" y="' + ry + '" width="' + rw + '" height="' + rh + '" fill="' + fill + '" opacity="' + opacity + '"/>';
+}).join('');
+}
+function renderTreeSvg(root, focusedId) {
+const positions = new Map();
+let leafCounter = 0;
+function measure(node, depth) {
+if (node.type === 'leaf') {
+const xIdx = leafCounter++;
+positions.set(node.id, { xIdx: xIdx, depth: depth, node: node });
+return xIdx;
+}
+const lx = measure(node.left, depth + 1);
+const rx = measure(node.right, depth + 1);
+const mid = (lx + rx) / 2;
+positions.set(node.id, { xIdx: mid, depth: depth, node: node });
+return mid;
+}
+measure(root, 0);
+const totalLeaves = Math.max(1, leafCounter);
+let maxDepth = 0;
+positions.forEach((p) => { if (p.depth > maxDepth) maxDepth = p.depth; });
+const W = 300;
+const H = 220;
+const padX = 28;
+const padY = 26;
+const usableW = W - padX * 2;
+const usableH = H - padY * 2;
+function toXY(pos) {
+return {
+x: totalLeaves === 1 ? W / 2 : padX + (pos.xIdx / (totalLeaves - 1)) * usableW,
+y: maxDepth === 0 ? H / 2 : padY + (pos.depth / maxDepth) * usableH
+};
+}
+let edgesMarkup = '';
+let nodesMarkup = '';
+function drawEdges(node) {
+if (node.type !== 'split') return;
+const p = toXY(positions.get(node.id));
+const l = toXY(positions.get(node.left.id));
+const r = toXY(positions.get(node.right.id));
+edgesMarkup += '<line x1="' + p.x.toFixed(1) + '" y1="' + p.y.toFixed(1) + '" x2="' + l.x.toFixed(1) + '" y2="' + l.y.toFixed(1) + '" stroke="var(--line-strong)" stroke-width="1"/>';
+edgesMarkup += '<line x1="' + p.x.toFixed(1) + '" y1="' + p.y.toFixed(1) + '" x2="' + r.x.toFixed(1) + '" y2="' + r.y.toFixed(1) + '" stroke="var(--line-strong)" stroke-width="1"/>';
+drawEdges(node.left);
+drawEdges(node.right);
+}
+drawEdges(root);
+positions.forEach((pos) => {
+const pt = toXY(pos);
+const n = pos.node;
+if (n.type === 'split') {
+const label = n.dir.toUpperCase() + ' ' + n.ratio.toFixed(2);
+const orient = n.dir === 'v' ? 'vertical' : 'horizontal';
+nodesMarkup += '<g class="tree-node-btn" data-tree-rotate="' + n.id + '" role="button" tabindex="0" aria-label="Rotate ' + orient + ' split, ratio ' + n.ratio.toFixed(2) + '">' +
+'<rect x="' + (pt.x - 24).toFixed(1) + '" y="' + (pt.y - 10).toFixed(1) + '" width="48" height="20" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1"/>' +
+'<text data-tree-label="' + n.id + '" x="' + pt.x.toFixed(1) + '" y="' + (pt.y + 3.5).toFixed(1) + '" text-anchor="middle" font-size="9" fill="var(--muted)">' + label + '</text>' +
+'</g>';
+} else {
+const isFocus = n.id === focusedId;
+const fill = isFocus ? 'var(--accent)' : 'var(--surface-alt)';
+const stroke = isFocus ? 'var(--accent)' : 'var(--line-strong)';
+const txtColor = isFocus ? 'var(--accent-ink)' : 'var(--ink)';
+const shortName = n.app.length > 7 ? n.app.slice(0, 6) + '.' : n.app;
+nodesMarkup += '<g class="tree-node-btn" data-tree-focus="' + n.id + '" role="button" tabindex="0" aria-label="Focus ' + n.app + ' window">' +
+'<rect x="' + (pt.x - 26).toFixed(1) + '" y="' + (pt.y - 11).toFixed(1) + '" width="52" height="22" fill="' + fill + '" stroke="' + stroke + '" stroke-width="1"/>' +
+'<text x="' + pt.x.toFixed(1) + '" y="' + (pt.y + 3.5).toFixed(1) + '" text-anchor="middle" font-size="9" font-weight="600" fill="' + txtColor + '">' + shortName + '</text>' +
+'</g>';
+}
+});
+treeSvg.innerHTML = edgesMarkup + nodesMarkup;
+}
+function renderWorkspace() {
+const ws = currentWs();
+const rect = canvasEl.getBoundingClientRect();
+const cw = Math.max(1, rect.width || 600);
+const ch = Math.max(1, rect.height || 310);
+lastCanvasW = cw;
+lastCanvasH = ch;
+const leaves = [];
+const dividers = [];
+solveLayout(ws.root, { x: 0, y: 0, w: cw, h: ch }, leaves, dividers);
+lastSolvedLeaves = leaves;
+const tilesHtml = leaves.map((item) => {
+const n = item.node;
+const r = item.rect;
+const isFocus = n.id === ws.focusedId;
+const wfHtml = n.lines.map((w, i) =>
+'<div class="wf-line' + (i === 0 ? ' strong' : '') + '" style="width:' + w + '%;"></div>'
+).join('');
+return '<div class="bsp-tile' + (isFocus ? ' is-focused' : '') + '" data-tile-id="' + n.id + '" style="left:' + r.x.toFixed(1) + 'px;top:' + r.y.toFixed(1) + 'px;width:' + r.w.toFixed(1) + 'px;height:' + r.h.toFixed(1) + 'px;">' +
+'<div class="tile-bar">' +
+'<span class="tile-app"><span class="tile-dot"></span>' + n.app + '</span>' +
+'<span class="tile-meta">' + n.meta + '</span>' +
+'</div>' +
+'<div class="tile-wireframe">' + wfHtml + '</div>' +
+'</div>';
+}).join('');
+const divsHtml = dividers.map((d) => {
+const orient = d.node.dir === 'v' ? 'vertical' : 'horizontal';
+return '<div class="bsp-divider dir-' + d.node.dir + '" data-div-id="' + d.node.id + '" role="separator" aria-orientation="' + orient + '" aria-label="Resize ' + orient + ' split" aria-valuenow="' + d.node.ratio.toFixed(2) + '" aria-valuemin="0.25" aria-valuemax="0.75" style="left:' + d.x.toFixed(1) + 'px;top:' + d.y.toFixed(1) + 'px;width:' + d.w.toFixed(1) + 'px;height:' + d.h.toFixed(1) + 'px;">' +
+'<span class="ratio-pill" aria-hidden="true">' + d.node.ratio.toFixed(2) + '</span>' +
+'</div>';
+}).join('');
+canvasEl.innerHTML = tilesHtml + divsHtml;
+renderMiniIcon(leaves, cw, ch, ws.focusedId);
+renderTreeSvg(ws.root, ws.focusedId);
+updateStatus();
+}
+function updateFocusDom() {
+const ws = currentWs();
+canvasEl.querySelectorAll('.bsp-tile').forEach((el) => {
+el.classList.toggle('is-focused', el.getAttribute('data-tile-id') === ws.focusedId);
+});
+renderMiniIcon(lastSolvedLeaves, lastCanvasW, lastCanvasH, ws.focusedId);
+renderTreeSvg(ws.root, ws.focusedId);
+updateStatus();
+}
+function setWorkspace(index) {
+stopDividerDrag(false);
+cancelPendingTileDrag();
+activeWsIndex = index;
+wsBtns.forEach((btn, i) => {
+const active = i === index;
+btn.classList.toggle('active', active);
+btn.setAttribute('aria-selected', active ? 'true' : 'false');
+});
+renderWorkspace();
+}
+// 6. BSP mutation commands
+function cmdNew() {
+const ws = currentWs();
+const leaves = getLeaves(ws.root);
+if (leaves.length >= 6) return;
+const found = findNode(ws.root, ws.focusedId);
+if (!found || found.node.type !== 'leaf') return;
+const targetRect = lastSolvedLeaves.find((l) => l.node.id === found.node.id);
+const dir = (targetRect && targetRect.rect.w >= targetRect.rect.h) ? 'v' : 'h';
+const template = APP_POOL[poolCursor++ % APP_POOL.length];
+const newLeaf = makeLeaf(template.app, template.meta, template.lines);
+const splitNode = makeSplit(dir, 0.50, found.node, newLeaf);
+if (!found.parent) {
+ws.root = splitNode;
+} el

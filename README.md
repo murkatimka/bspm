@@ -10,6 +10,20 @@ A minimal, keyboard-driven tiling window manager for macOS written in pure C17.
 
 Zero external dependencies. No private frameworks. No built-in keylogger (pair `bspc` with `skhd` or similar).
 
+## Quick Install
+
+```sh
+curl -fsSL https://murkatimka.github.io/install.sh | sh -s -- bspm
+```
+
+Skip `skhd` if you already use another hotkey daemon:
+
+```sh
+curl -fsSL https://murkatimka.github.io/install.sh | sh -s -- bspm --no-skhd
+```
+
+> Existing `~/.config/bspm/bspmrc`, `skhd`, and `~/.skhdrc` are preserved.
+
 ## Build
 
 Requires macOS with Xcode Command Line Tools (`clang`, `make`) and Accessibility permission granted to `bspm` in **System Settings → Privacy & Security → Accessibility**.

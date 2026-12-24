@@ -1,0 +1,20 @@
+#ifndef BSPM_WORKSPACE_H
+#define BSPM_WORKSPACE_H
+
+#include <sys/types.h>
+
+typedef struct {
+    void (*on_app_launch)(pid_t pid, void *ctx);
+    void (*on_app_activate)(pid_t pid, void *ctx);
+    void (*on_app_hide)(pid_t pid, void *ctx);
+    void (*on_app_unhide)(pid_t pid, void *ctx);
+    void (*on_sleep)(void *ctx);
+    void (*on_wake)(void *ctx);
+    void (*on_screen_lock)(void *ctx);
+    void (*on_screen_unlock)(void *ctx);
+} WorkspaceCallbacks;
+
+void workspace_observer_start(const WorkspaceCallbacks *callbacks, void *ctx);
+void workspace_observer_stop(void);
+
+#endif /* BSPM_WORKSPACE_H */

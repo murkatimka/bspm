@@ -107,7 +107,15 @@ bool ax_focus(AXUIElementRef window);
 /* Close a window by pressing its AX close button. */
 bool ax_close(AXUIElementRef window);
 
+/*
+ * Probe a window with a single kAXRoleAttribute read. Sets *out_valid to false
+ * only for NULL/invalid/no-value elements (busy/timed-out remain valid) and
+ * *out_alive to true only when the read succeeded.
+ */
+void ax_probe_window(AXUIElementRef window, bool *out_valid, bool *out_alive);
+
 /* Window state queries. */
+bool ax_pid_is_hidden(pid_t pid);
 bool ax_window_is_fullscreen(AXUIElementRef window);
 bool ax_window_is_minimized(AXUIElementRef window);
 bool ax_window_is_alive(AXUIElementRef window);

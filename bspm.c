@@ -26,9 +26,10 @@
 
 #include "ax.h"
 #include "tree.h"
+#include "workspace.h"
 
 #define DESKTOP_COUNT 9
-#define SCAN_INTERVAL_SECONDS 1.0
+#define SCAN_INTERVAL_SECONDS 2.5
 #define COMMAND_MAX 512
 #define RESPONSE_MAX 1024
 #define DEFAULT_TOP_PADDING 38.0
@@ -46,8 +47,10 @@
 #define PENDING_FOCUS_DESKTOP_DELAY_SEC 0.080
 #define DESTROY_FOCUS_RECHECK_SEC 0.120
 #define RETRY_SYNC_DELAY_SEC 1.10
+#define WAKE_GRACE_SEC 2.5
+#define FAST_RETRY_SYNC_DELAY_SEC 0.04
 #define RETRY_UNKNOWN_SUBROLE_DELAY_SEC 0.50
-#define MAX_RETRY_SYNC_ATTEMPTS 3
+#define MAX_RETRY_SYNC_ATTEMPTS 6
 #define MAX_WINDOW_RULES 64
 #define MIN_SIZE_OVERFLOW_PX 24.0
 #define WARNING_PASSIVE_INTERVAL_SEC 2.0
@@ -174,6 +177,9 @@ typedef struct Daemon {
     int retry_sync_attempts;
     bool retry_needed;
     bool in_retry_sync;
+    bool system_asleep;
+    bool screen_locked;
+    CFAbsoluteTime wake_grace_until;
 
     CFRunLoopTimerRef pending_focus_desktop_timer;
     uint32_t pending_focus_window_id;
@@ -263,6 +269,9 @@ static void cancel_destroy_focus_timer(Daemon *daemon);
 static void schedule_destroy_focus_recheck(Daemon *daemon);
 static bool node_is_visible_window(Daemon *daemon, Node *node);
 static bool active_desktop_has_visible_window(Daemon *daemon);
+static bool sync_windows(Daemon *daemon, bool initial);
+static void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
+                                      pid_t event_pid, bool is_app_activation);
 
 static size_t count_desktop_windows(const Node *node)
 {
@@ -566,6 +575,144 @@ static Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop
 
 static AppObserver *find_observer(Daemon *daemon, pid_t pid);
 static void ensure_observer(Daemon *daemon, pid_t pid);
+
+static double retry_backoff_delay(int attempt)
+{
+    switch (attempt) {
+    case 0:
+        return 0.04;
+    case 1:
+        return 0.08;
+    case 2:
+        return 0.15;
+    case 3:
+        return 0.30;
+    case 4:
+        return 0.60;
+    default:
+        return 1.0;
+    }
+}
+
+static bool daemon_display_unavailable(const Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return true;
+    }
+    return daemon->system_asleep || daemon->screen_locked ||
+           CGDisplayIsAsleep(CGMainDisplayID());
+}
+
+static void ws_on_app_launch(pid_t pid, void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    if (daemon == NULL || daemon->shutting_down || pid <= 0) {
+        return;
+    }
+    ensure_observer(daemon, pid);
+    if (!daemon_display_unavailable(daemon)) {
+        request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+    }
+}
+
+static void ws_on_app_activate(pid_t pid, void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    if (daemon == NULL || daemon->shutting_down || pid <= 0) {
+        return;
+    }
+    if (find_observer(daemon, pid) == NULL) {
+        ensure_observer(daemon, pid);
+        if (!daemon_display_unavailable(daemon)) {
+            request_retry_sync(daemon, 0.03);
+        }
+    }
+    if (!daemon_display_unavailable(daemon) &&
+        !daemon->is_applying_layout &&
+        CFAbsoluteTimeGetCurrent() >= daemon->ignore_layout_events_until) {
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        if (app != NULL) {
+            update_focus_from_element(daemon, app, pid, true);
+            CFRelease(app);
+        }
+    }
+}
+
+static void ws_on_app_hide(pid_t pid, void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    (void)pid;
+    if (daemon == NULL || daemon->shutting_down) {
+        return;
+    }
+    if (!daemon_display_unavailable(daemon)) {
+        if (!daemon->is_applying_layout && !daemon->syncing) {
+            (void)sync_windows(daemon, false);
+        } else {
+            request_retry_sync(daemon, 0.015);
+        }
+    }
+}
+
+static void ws_on_app_unhide(pid_t pid, void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    if (daemon == NULL || daemon->shutting_down) {
+        return;
+    }
+    ensure_observer(daemon, pid);
+    if (!daemon_display_unavailable(daemon)) {
+        request_retry_sync(daemon, 0.03);
+    }
+}
+
+static void ws_on_sleep(void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    if (daemon == NULL) {
+        return;
+    }
+    daemon->system_asleep = true;
+    cancel_retry_sync_timer(daemon);
+}
+
+static void ws_on_wake(void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    if (daemon == NULL) {
+        return;
+    }
+    daemon->system_asleep = false;
+    daemon->wake_grace_until = CFAbsoluteTimeGetCurrent() + WAKE_GRACE_SEC;
+    if (!daemon->screen_locked) {
+        schedule_display_reconfig(daemon);
+        request_retry_sync(daemon, 0.35);
+    }
+}
+
+static void ws_on_screen_lock(void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    if (daemon == NULL) {
+        return;
+    }
+    daemon->screen_locked = true;
+    cancel_retry_sync_timer(daemon);
+}
+
+static void ws_on_screen_unlock(void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    if (daemon == NULL) {
+        return;
+    }
+    daemon->screen_locked = false;
+    daemon->wake_grace_until = CFAbsoluteTimeGetCurrent() + WAKE_GRACE_SEC;
+    if (!daemon->system_asleep) {
+        schedule_display_reconfig(daemon);
+        request_retry_sync(daemon, 0.35);
+    }
+}
 
 static void tracked_set(Daemon *daemon, uint32_t window_id, pid_t pid)
 {
@@ -1376,6 +1523,67 @@ static Node *find_node_by_ax_element(Daemon *daemon, AXUIElementRef element,
     return NULL;
 }
 
+static bool tracked_window_exists_for_element(Daemon *daemon,
+                                               AXUIElementRef element)
+{
+    if (daemon == NULL || element == NULL) {
+        return false;
+    }
+    if (find_node_by_ax_element(daemon, element, NULL) != NULL) {
+        return true;
+    }
+    return scratchpad_find_by_ax(daemon, element) >= 0;
+}
+
+static bool app_focused_window_is_tracked(Daemon *daemon,
+                                          AXUIElementRef element, pid_t pid)
+{
+    if (element != NULL &&
+        tracked_window_exists_for_element(daemon, element)) {
+        return true;
+    }
+    CFTypeRef focused_ref = NULL;
+    if (element != NULL &&
+        AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute,
+                                      &focused_ref) == kAXErrorSuccess &&
+        focused_ref != NULL) {
+        bool found = false;
+        if (CFGetTypeID(focused_ref) == AXUIElementGetTypeID()) {
+            found = tracked_window_exists_for_element(
+                daemon, (AXUIElementRef)focused_ref);
+        }
+        CFRelease(focused_ref);
+        focused_ref = NULL;
+        if (found) {
+            return true;
+        }
+    } else if (focused_ref != NULL) {
+        CFRelease(focused_ref);
+        focused_ref = NULL;
+    }
+    if (pid <= 0) {
+        return false;
+    }
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (app == NULL) {
+        return false;
+    }
+    AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute,
+                                                &focused_ref);
+    CFRelease(app);
+    bool found = false;
+    if (err == kAXErrorSuccess && focused_ref != NULL) {
+        if (CFGetTypeID(focused_ref) == AXUIElementGetTypeID()) {
+            found = tracked_window_exists_for_element(
+                daemon, (AXUIElementRef)focused_ref);
+        }
+        CFRelease(focused_ref);
+    } else if (focused_ref != NULL) {
+        CFRelease(focused_ref);
+    }
+    return found;
+}
+
 static bool node_is_visible_window(Daemon *daemon, Node *node)
 {
     if (node == NULL || !node_is_leaf(node) || node->hidden ||
@@ -1466,6 +1674,24 @@ static void find_active_pid_walk(Daemon *daemon, Node *node, pid_t pid,
         ax_is_window_valid((AXUIElementRef)node->ax_ref)) {
         *out_valid = node;
     }
+}
+
+static Node *find_first_leaf_for_pid(Daemon *daemon, Node *node, pid_t pid)
+{
+    if (node == NULL) {
+        return NULL;
+    }
+    if (!node_is_leaf(node)) {
+        Node *found = find_first_leaf_for_pid(daemon, node->first_child, pid);
+        if (found != NULL) {
+            return found;
+        }
+        return find_first_leaf_for_pid(daemon, node->second_child, pid);
+    }
+    if (node_pid(daemon, node) == pid) {
+        return node;
+    }
+    return NULL;
 }
 
 static void cancel_pending_focus_desktop_timer(Daemon *daemon)
@@ -1665,7 +1891,7 @@ static void schedule_destroy_focus_recheck(Daemon *daemon)
 }
 
 static void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
-                                      pid_t event_pid)
+                                      pid_t event_pid, bool is_app_activation)
 {
     if (element == NULL) {
         return;
@@ -1708,6 +1934,43 @@ static void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
         }
     }
 
+    if (found == NULL && is_app_activation && event_pid > 0) {
+        Node *active_valid = NULL;
+        bool active_any = false;
+        find_active_pid_walk(
+            daemon, daemon->desktops[daemon->active_desktop].tree.root,
+            event_pid, &active_valid, &active_any);
+        if (!active_any) {
+            for (int i = 0; i < DESKTOP_COUNT; i++) {
+                if (i == daemon->active_desktop) {
+                    continue;
+                }
+                Desktop *desktop = &daemon->desktops[i];
+                if (desktop->tree.root == NULL) {
+                    continue;
+                }
+                Node *candidate = NULL;
+                if (desktop->focused_window_id != 0) {
+                    Node *focused = tree_find_window(
+                        &desktop->tree, desktop->focused_window_id);
+                    if (focused != NULL && node_is_leaf(focused) &&
+                        node_pid(daemon, focused) == event_pid) {
+                        candidate = focused;
+                    }
+                }
+                if (candidate == NULL) {
+                    candidate = find_first_leaf_for_pid(
+                        daemon, desktop->tree.root, event_pid);
+                }
+                if (candidate != NULL) {
+                    found = candidate;
+                    found_desktop = i;
+                    break;
+                }
+            }
+        }
+    }
+
     if (found == NULL) {
         return;
     }
@@ -1724,7 +1987,7 @@ static void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
         (now - daemon->last_destroy_time) <= CMD_W_GUARD_SEC;
     bool other_desktop = found_desktop != daemon->active_desktop;
 
-    if (is_parked) {
+    if (is_parked && (!is_app_activation || guard_active)) {
         double wx = 0.0;
         double wy = 0.0;
         double ww = 0.0;
@@ -2122,6 +2385,9 @@ static bool sync_windows(Daemon *daemon, bool initial)
     if (daemon->syncing || daemon->is_applying_layout) {
         return false;
     }
+    if (daemon_display_unavailable(daemon)) {
+        return false;
+    }
     daemon->syncing = true;
 
     uint32_t live_ids[MAX_LIVE_WINDOWS];
@@ -2153,37 +2419,60 @@ static bool sync_windows(Daemon *daemon, bool initial)
         collect_leaf_ids_walk(daemon->desktops[i].tree.root, &existing);
     }
 
+    bool in_wake_grace =
+        CFAbsoluteTimeGetCurrent() < daemon->wake_grace_until;
+
     for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
         ScratchpadSlot *sp = &daemon->scratchpads[s];
         if (sp->window_id == 0) {
             continue;
         }
         AXUIElementRef ax_ref = sp->ax_ref;
-        bool valid = ax_ref != NULL && ax_is_window_valid(ax_ref);
-        bool minimized = ax_ref != NULL && ax_window_is_minimized(ax_ref);
-        bool fullscreen = ax_ref != NULL && ax_window_is_fullscreen(ax_ref);
         bool in_live = live_ids_contains(live_ids, live_count, sp->window_id);
         AxWindow *match = list_ok ? ax_window_list_find(&list, sp->window_id)
                                   : NULL;
-        if (match != NULL && match->element != NULL &&
-            (ax_ref == NULL || !valid || !CFEqual(ax_ref, match->element))) {
-            if (ax_is_window_valid(match->element)) {
+        bool valid = false;
+        bool alive = false;
+        bool minimized = false;
+        bool fullscreen = false;
+        bool app_hidden = false;
+        if (match != NULL && match->element != NULL) {
+            if (ax_ref == NULL || !CFEqual(ax_ref, match->element)) {
                 if (sp->ax_ref != NULL) {
                     CFRelease(sp->ax_ref);
                 }
                 sp->ax_ref = (AXUIElementRef)CFRetain(match->element);
                 sp->pid = match->pid;
                 ax_ref = sp->ax_ref;
-                valid = true;
+            }
+            valid = true;
+            alive = true;
+            if (ax_ref != NULL) {
+                minimized = ax_window_is_minimized(ax_ref);
+            }
+        } else {
+            ax_probe_window(ax_ref, &valid, &alive);
+            if (valid && ax_ref != NULL) {
                 minimized = ax_window_is_minimized(ax_ref);
                 fullscreen = ax_window_is_fullscreen(ax_ref);
             }
+            pid_t pid = sp->pid;
+            if (pid <= 0 && ax_ref != NULL &&
+                AXUIElementGetPid(ax_ref, &pid) != kAXErrorSuccess) {
+                pid = 0;
+            }
+            app_hidden = pid > 0 && ax_pid_is_hidden(pid);
+        }
+        if (in_wake_grace) {
+            if (!valid || (!in_live && !alive)) {
+                need_retry = true;
+            }
+            continue;
         }
         bool remove_sp = false;
-        if (minimized || !valid) {
+        if (minimized || app_hidden || !valid) {
             remove_sp = true;
         } else {
-            bool alive = ax_window_is_alive(ax_ref);
             if (fullscreen || (!in_live && !alive)) {
                 remove_sp = true;
             }
@@ -2201,39 +2490,58 @@ static bool sync_windows(Daemon *daemon, bool initial)
             continue;
         }
         AXUIElementRef ax_ref = (AXUIElementRef)node->ax_ref;
-        bool valid = ax_ref != NULL && ax_is_window_valid(ax_ref);
-        bool minimized = ax_ref != NULL && ax_window_is_minimized(ax_ref);
-        bool fullscreen = ax_ref != NULL && ax_window_is_fullscreen(ax_ref);
         bool in_live = live_ids_contains(live_ids, live_count, window_id);
         AxWindow *match = list_ok ? ax_window_list_find(&list, window_id)
                                   : NULL;
+        bool valid = false;
+        bool alive = false;
+        bool minimized = false;
+        bool fullscreen = false;
+        bool app_hidden = false;
 
-        if (match != NULL && match->element != NULL &&
-            (ax_ref == NULL || !valid ||
-             !CFEqual(ax_ref, match->element))) {
-            if (ax_is_window_valid(match->element) &&
-                rebind_node_ax_ref(daemon, node, match->element,
-                                   match->pid)) {
-                ax_ref = (AXUIElementRef)node->ax_ref;
-                valid = true;
-                minimized = ax_ref != NULL &&
-                            ax_window_is_minimized(ax_ref);
-                fullscreen = ax_ref != NULL &&
-                             ax_window_is_fullscreen(ax_ref);
-                changed = true;
+        if (match != NULL && match->element != NULL) {
+            if (ax_ref == NULL || !CFEqual(ax_ref, match->element)) {
+                if (rebind_node_ax_ref(daemon, node, match->element,
+                                       match->pid)) {
+                    ax_ref = (AXUIElementRef)node->ax_ref;
+                    changed = true;
+                }
             }
+            valid = true;
+            alive = true;
+            if (ax_ref != NULL) {
+                minimized = ax_window_is_minimized(ax_ref);
+            }
+        } else {
+            ax_probe_window(ax_ref, &valid, &alive);
+            if (valid && ax_ref != NULL) {
+                minimized = ax_window_is_minimized(ax_ref);
+                fullscreen = ax_window_is_fullscreen(ax_ref);
+            }
+            pid_t pid = 0;
+            if (!tracked_get_pid(daemon, window_id, &pid) &&
+                ax_ref != NULL &&
+                AXUIElementGetPid(ax_ref, &pid) != kAXErrorSuccess) {
+                pid = 0;
+            }
+            app_hidden = pid > 0 && ax_pid_is_hidden(pid);
         }
 
+        if (in_wake_grace) {
+            if (!valid || (!in_live && !alive)) {
+                need_retry = true;
+            }
+            continue;
+        }
         bool remove_node = false;
         bool record_destroy = false;
-        if (minimized) {
+        if (minimized || app_hidden) {
             remove_node = true;
         } else if (!valid) {
             remove_node = true;
             record_destroy = true;
             need_retry = true;
         } else {
-            bool alive = ax_window_is_alive(ax_ref);
             if (fullscreen || (!in_live && !alive)) {
                 remove_node = true;
                 record_destroy = true;
@@ -2419,12 +2727,15 @@ static bool sync_windows(Daemon *daemon, bool initial)
                     ax_classify_window(list.windows[i].element);
                 if (kind == AX_WIN_INVALID) {
                     need_retry = true;
+                    if (retry_delay > FAST_RETRY_SYNC_DELAY_SEC) {
+                        retry_delay = FAST_RETRY_SYNC_DELAY_SEC;
+                    }
                     continue;
                 }
                 if (kind == AX_WIN_UNKNOWN) {
                     need_retry = true;
-                    if (retry_delay > RETRY_UNKNOWN_SUBROLE_DELAY_SEC) {
-                        retry_delay = RETRY_UNKNOWN_SUBROLE_DELAY_SEC;
+                    if (retry_delay > FAST_RETRY_SYNC_DELAY_SEC) {
+                        retry_delay = FAST_RETRY_SYNC_DELAY_SEC;
                     }
                     continue;
                 }
@@ -2621,7 +2932,16 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
 {
     (void)observer;
     Daemon *daemon = (Daemon *)context;
-    if (daemon == NULL || notification == NULL || daemon->is_applying_layout) {
+    if (daemon == NULL || notification == NULL) {
+        return;
+    }
+    if (daemon->is_applying_layout) {
+        if (CFEqual(notification, kAXWindowCreatedNotification) ||
+            CFEqual(notification, kAXUIElementDestroyedNotification) ||
+            CFEqual(notification, kAXWindowMiniaturizedNotification) ||
+            CFEqual(notification, kAXWindowDeminiaturizedNotification)) {
+            request_retry_sync(daemon, 0.015);
+        }
         return;
     }
 
@@ -2636,6 +2956,10 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
 
     if (CFEqual(notification, kAXWindowCreatedNotification)) {
         flush_pending_desktop_switch(daemon);
+        (void)sync_windows(daemon, false);
+    } else if (CFEqual(notification, kAXWindowMiniaturizedNotification) ||
+               CFEqual(notification,
+                        kAXWindowDeminiaturizedNotification)) {
         (void)sync_windows(daemon, false);
     } else if (CFEqual(notification, kAXUIElementDestroyedNotification)) {
         pid_t destroyed_pid = 0;
@@ -2715,7 +3039,7 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
             AXUIElementGetPid(element, &event_pid) != kAXErrorSuccess) {
             event_pid = 0;
         }
-        update_focus_from_element(daemon, element, event_pid);
+        update_focus_from_element(daemon, element, event_pid, false);
     } else if (CFEqual(notification, kAXApplicationActivatedNotification)) {
         if (CFAbsoluteTimeGetCurrent() < daemon->ignore_layout_events_until) {
             return;
@@ -2725,8 +3049,18 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
             AXUIElementGetPid(element, &event_pid) != kAXErrorSuccess) {
             event_pid = 0;
         }
-        update_focus_from_element(daemon, element, event_pid);
-        (void)sync_windows(daemon, false);
+        update_focus_from_element(daemon, element, event_pid, true);
+        bool need_sync = false;
+        if (event_pid > 0 && find_observer(daemon, event_pid) == NULL) {
+            ensure_observer(daemon, event_pid);
+            need_sync = true;
+        } else if (!app_focused_window_is_tracked(daemon, element,
+                                                  event_pid)) {
+            need_sync = true;
+        }
+        if (need_sync) {
+            (void)sync_windows(daemon, false);
+        }
     }
 }
 
@@ -3556,6 +3890,10 @@ static void retry_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
         d->retry_needed = false;
         return;
     }
+    if (daemon_display_unavailable(d)) {
+        d->retry_needed = false;
+        return;
+    }
     d->retry_sync_attempts++;
     d->in_retry_sync = true;
     d->retry_needed = false;
@@ -3576,7 +3914,7 @@ static void retry_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
     if (d->retry_needed || !ok) {
         d->retry_needed = true;
         if (d->retry_sync_attempts < MAX_RETRY_SYNC_ATTEMPTS) {
-            request_retry_sync(d, RETRY_SYNC_DELAY_SEC);
+            request_retry_sync(d, retry_backoff_delay(d->retry_sync_attempts));
         } else {
             d->retry_needed = false;
             cancel_retry_sync_timer(d);
@@ -6773,6 +7111,7 @@ static void restore_hidden_windows(Daemon *daemon)
 
 static void cleanup_daemon(Daemon *daemon)
 {
+    workspace_observer_stop();
     cancel_switch_timer(daemon);
     cancel_resize_timer(daemon);
     cancel_move_timer(daemon);
@@ -6933,6 +7272,9 @@ int main(void)
     daemon.restoring_state = false;
     daemon.last_destroy_pid = 0;
     daemon.last_destroy_time = 0.0;
+    daemon.system_asleep = false;
+    daemon.screen_locked = false;
+    daemon.wake_grace_until = 0.0;
     daemon.running = true;
     for (size_t i = 0; i < 8; i++) {
         daemon.subscribers[i] = -1;
@@ -6968,6 +7310,17 @@ int main(void)
         cleanup_daemon(&daemon);
         return 1;
     }
+    WorkspaceCallbacks ws_cbs = {
+        .on_app_launch = ws_on_app_launch,
+        .on_app_activate = ws_on_app_activate,
+        .on_app_hide = ws_on_app_hide,
+        .on_app_unhide = ws_on_app_unhide,
+        .on_sleep = ws_on_sleep,
+        .on_wake = ws_on_wake,
+        .on_screen_lock = ws_on_screen_lock,
+        .on_screen_unlock = ws_on_screen_unlock,
+    };
+    workspace_observer_start(&ws_cbs, &daemon);
 
     state_load(&daemon);
     daemon.restoring_state = true;

@@ -19,6 +19,8 @@ static const CFStringRef kAxNotifications[] = {
     kAXUIElementDestroyedNotification,
     kAXFocusedWindowChangedNotification,
     kAXApplicationActivatedNotification,
+    kAXWindowMiniaturizedNotification,
+    kAXWindowDeminiaturizedNotification,
 };
 
 #define AX_NOTIFICATION_COUNT (sizeof(kAxNotifications) / sizeof(kAxNotifications[0]))
@@ -246,6 +248,31 @@ static AXUIElementRef ax_create_application(pid_t pid)
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     ax_set_messaging_timeout(app);
     return app;
+}
+
+bool ax_pid_is_hidden(pid_t pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    AXUIElementRef app = ax_create_application(pid);
+    if (app == NULL) {
+        return false;
+    }
+    CFTypeRef hidden_ref = NULL;
+    bool hidden = false;
+    AXError err = ax_copy_attribute_pid(app, kAXHiddenAttribute,
+                                        &hidden_ref, pid);
+    if (err == kAXErrorSuccess && hidden_ref != NULL) {
+        if (CFGetTypeID(hidden_ref) == CFBooleanGetTypeID()) {
+            hidden = CFBooleanGetValue((CFBooleanRef)hidden_ref) == true;
+        }
+    }
+    if (hidden_ref != NULL) {
+        CFRelease(hidden_ref);
+    }
+    CFRelease(app);
+    return hidden;
 }
 
 static void ax_eui_finish_disable(pid_t pid, AXUIElementRef app,
@@ -732,10 +759,16 @@ bool ax_window_is_minimized(AXUIElementRef window)
     return minimized;
 }
 
-bool ax_window_is_alive(AXUIElementRef window)
+void ax_probe_window(AXUIElementRef window, bool *out_valid, bool *out_alive)
 {
     if (window == NULL) {
-        return false;
+        if (out_valid != NULL) {
+            *out_valid = false;
+        }
+        if (out_alive != NULL) {
+            *out_alive = false;
+        }
+        return;
     }
     ax_set_messaging_timeout(window);
     CFTypeRef role_ref = NULL;
@@ -743,24 +776,29 @@ bool ax_window_is_alive(AXUIElementRef window)
     if (role_ref != NULL) {
         CFRelease(role_ref);
     }
-    return error == kAXErrorSuccess;
+    if (out_valid != NULL) {
+        *out_valid = (error != kAXErrorInvalidUIElement &&
+                      error != kAXErrorNoValue);
+    }
+    if (out_alive != NULL) {
+        *out_alive = (error == kAXErrorSuccess);
+    }
+}
+
+bool ax_window_is_alive(AXUIElementRef window)
+{
+    bool valid = false;
+    bool alive = false;
+    ax_probe_window(window, &valid, &alive);
+    return alive;
 }
 
 bool ax_is_window_valid(AXUIElementRef window)
 {
-    if (window == NULL) {
-        return false;
-    }
-    ax_set_messaging_timeout(window);
-    CFTypeRef role_ref = NULL;
-    AXError error = ax_copy_attribute(window, kAXRoleAttribute, &role_ref);
-    if (role_ref != NULL) {
-        CFRelease(role_ref);
-    }
-    if (error == kAXErrorInvalidUIElement || error == kAXErrorNoValue) {
-        return false;
-    }
-    return true;
+    bool valid = false;
+    bool alive = false;
+    ax_probe_window(window, &valid, &alive);
+    return valid;
 }
 
 static bool ax_window_is_manageable(AXUIElementRef window, CGRect *out_frame)
@@ -869,6 +907,22 @@ static void collect_windows_for_pid(pid_t pid, CgWindow *candidates, size_t cand
     AXUIElementRef app = ax_create_application(pid);
     if (app == NULL) {
         return;
+    }
+
+    CFTypeRef hidden_ref = NULL;
+    if (ax_copy_attribute_pid(app, kAXHiddenAttribute, &hidden_ref, pid) ==
+            kAXErrorSuccess &&
+        hidden_ref != NULL) {
+        bool hidden =
+            CFGetTypeID(hidden_ref) == CFBooleanGetTypeID() &&
+            CFBooleanGetValue((CFBooleanRef)hidden_ref) == true;
+        CFRelease(hidden_ref);
+        if (hidden) {
+            CFRelease(app);
+            return;
+        }
+    } else if (hidden_ref != NULL) {
+        CFRelease(hidden_ref);
     }
 
     CFTypeRef windows_ref = NULL;

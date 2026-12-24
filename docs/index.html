@@ -1,4 +1,30 @@
-mono); font-variant-numeric:tabular-nums; }
+>
+<html lang="en" data-theme="graphite">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>bspm — Binary Space Partitioning Tiling for macOS</title>
+<meta name="description" content="Native macOS BSP tiling window manager in pure C17. Single-threaded CFRunLoop daemon, Unix socket IPC, Accessibility API, zero external dependencies." />
+<meta name="theme-color" content="#111214" />
+<meta property="og:title" content="bspm — Binary Space Partitioning Tiling for macOS" />
+<meta property="og:description" content="Single-threaded C17 daemon, bspc CLI, optional AppKit bar. BSP + Master/Stack layouts across 9 desktops. Zero external dependencies." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://murkatimka.github.io/bspm/" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect x='50' y='50' width='412' height='412' rx='92' fill='%23F2F1EC' stroke='%23D2D0C6' stroke-width='1.5'/%3E%3Crect x='114' y='126' width='134' height='260' fill='%23141413'/%3E%3Crect x='269' y='131' width='124' height='114' fill='none' stroke='%23141413' stroke-width='10'/%3E%3Crect x='269' y='269' width='50' height='112' fill='none' stroke='%23A8A69D' stroke-width='10'/%3E%3Crect x='336' y='264' width='62' height='122' fill='%232563EB'/%3E%3C/svg%3E" />
+<style>:root,[data-theme="graphite"] { --bg:#111214; --surface:#17181B; --surface-alt:#1D1F23; --line:#27292E; --line-strong:#3A3D45; --ink:#EEEDE8; --muted:#8B8D94; --accent:#2563EB; --accent-ink:#FFFFFF; --accent-text:#60A5FA; --wire:#23252A; --wire-strong:#353840; --mono:ui-monospace,"SF Mono",Menlo,Monaco,Consolas,monospace; }
+[data-theme="paper"] { --bg:#F7F7F4; --surface:#FFFFFF; --surface-alt:#EFEFE9; --line:#DFDFD8; --line-strong:#C6C6BC; --ink:#141413; --muted:#6E6D68; --accent:#2563EB; --accent-ink:#FFFFFF; --accent-text:#2563EB; --wire:#E6E6DF; --wire-strong:#CFCFC6; }
+*,*::before,*::after { box-sizing:border-box; }
+html,body { width:100%; max-width:100%; overflow-x:clip; margin:0; padding:0; background-color:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Helvetica,Arial,sans-serif; font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale; }
+html { scroll-behavior:smooth; }
+h1,h2,h3,p,ul,pre,figure { margin:0; }
+a { color:inherit; text-decoration:none; overflow-wrap:anywhere; }
+code { font-family:var(--mono); font-size:0.95em; overflow-wrap:anywhere; }
+button { font:inherit; color:inherit; background:transparent; border:0; padding:0; cursor:pointer; }
+svg { display:block; width:100%; max-width:100%; height:auto; }
+header,main,footer,section,article,div,pre,nav,aside { min-width:0; max-width:100%; }
+:focus-visible { outline:2px solid var(--accent-text); outline-offset:2px; }
+.arch-mobile text, .arch-desktop text, #treeSvg text { font-family: var(--mono); }
+.mono { font-family:var(--mono); font-variant-numeric:tabular-nums; }
 .shell { width:100%; max-width:1180px; margin:0 auto; }
 .masthead { position:sticky; top:0; z-index:50; background-color:var(--bg); border-bottom:1px solid var(--line); }
 .masthead-inner { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; padding:10px 16px; }
@@ -823,4 +849,431 @@ const newLeaf = makeLeaf(template.app, template.meta, template.lines);
 const splitNode = makeSplit(dir, 0.50, found.node, newLeaf);
 if (!found.parent) {
 ws.root = splitNode;
-} el
+} else if (found.parent.left === found.node) {
+found.parent.left = splitNode;
+} else {
+found.parent.right = splitNode;
+}
+ws.focusedId = newLeaf.id;
+renderWorkspace();
+}
+function rotate90(node) {
+if (!node || node.type !== 'split') return;
+if (node.dir === 'h') {
+node.dir = 'v';
+} else {
+node.dir = 'h';
+const tmp = node.left;
+node.left = node.right;
+node.right = tmp;
+}
+rotate90(node.left);
+rotate90(node.right);
+}
+function cmdRotate(specificSplitId) {
+const ws = currentWs();
+let splitNode = null;
+if (specificSplitId) {
+const res = findNode(ws.root, specificSplitId);
+if (res && res.node.type === 'split') splitNode = res.node;
+} else {
+const res = findNode(ws.root, ws.focusedId);
+if (res && res.parent) splitNode = res.parent;
+}
+if (!splitNode) return;
+rotate90(splitNode);
+renderWorkspace();
+}
+function cmdFlip() {
+const ws = currentWs();
+const res = findNode(ws.root, ws.focusedId);
+if (!res || !res.parent) return;
+res.parent.dir = res.parent.dir === 'v' ? 'h' : 'v';
+renderWorkspace();
+}
+function cmdBalance() {
+const ws = currentWs();
+(function balance(node) {
+if (!node || node.type !== 'split') return;
+node.ratio = 0.50;
+balance(node.left);
+balance(node.right);
+})(ws.root);
+renderWorkspace();
+}
+function cmdClose() {
+const ws = currentWs();
+const res = findNode(ws.root, ws.focusedId);
+if (!res || !res.parent) return;
+const parent = res.parent;
+const sibling = parent.left === res.node ? parent.right : parent.left;
+const grand = findNode(ws.root, parent.id);
+if (!grand || !grand.parent) {
+ws.root = sibling;
+} else if (grand.parent.left === parent) {
+grand.parent.left = sibling;
+} else {
+grand.parent.right = sibling;
+}
+const remaining = getLeaves(sibling);
+ws.focusedId = remaining[0] ? remaining[0].id : getLeaves(ws.root)[0].id;
+renderWorkspace();
+}
+function cmdFocusDir(dir) {
+const ws = currentWs();
+const cur = lastSolvedLeaves.find((l) => l.node.id === ws.focusedId);
+if (!cur) return;
+const cx = cur.rect.x + cur.rect.w / 2;
+const cy = cur.rect.y + cur.rect.h / 2;
+let best = null;
+let bestDist = Infinity;
+lastSolvedLeaves.forEach((cand) => {
+if (cand.node.id === ws.focusedId) return;
+const tx = cand.rect.x + cand.rect.w / 2;
+const ty = cand.rect.y + cand.rect.h / 2;
+const dx = tx - cx;
+const dy = ty - cy;
+const valid =
+(dir === 'left' && dx < -4) ||
+(dir === 'right' && dx > 4) ||
+(dir === 'up' && dy < -4) ||
+(dir === 'down' && dy > 4);
+if (!valid) return;
+const dist = Math.hypot(dx, dy);
+if (dist < bestDist) {
+bestDist = dist;
+best = cand;
+}
+});
+if (best) {
+ws.focusedId = best.node.id;
+updateFocusDom();
+}
+}
+// 7. Pointer interaction: divider resize + locked tile drag easter egg
+let pendingTileDrag = null;
+let dividerDrag = null;
+function cancelPendingTileDrag() {
+if (!pendingTileDrag) return;
+const p = pendingTileDrag;
+pendingTileDrag = null;
+try {
+if (canvasEl.hasPointerCapture && canvasEl.hasPointerCapture(p.pointerId)) {
+canvasEl.releasePointerCapture(p.pointerId);
+}
+} catch (_) {}
+}
+function flashLockedTile(tileEl) {
+if (!tileEl) return;
+tileEl.classList.remove('is-locked');
+void tileEl.offsetWidth;
+tileEl.classList.add('is-locked');
+if (tileEl._lockTimer) clearTimeout(tileEl._lockTimer);
+tileEl._lockTimer = setTimeout(() => {
+tileEl.classList.remove('is-locked');
+tileEl._lockTimer = 0;
+}, 500);
+}
+function setTileRect(el, r) {
+el.style.left = r.x.toFixed(1) + 'px';
+el.style.top = r.y.toFixed(1) + 'px';
+el.style.width = r.w.toFixed(1) + 'px';
+el.style.height = r.h.toFixed(1) + 'px';
+}
+function startDividerDrag(e, divEl) {
+e.preventDefault();
+cancelPendingTileDrag();
+const splitId = divEl.getAttribute('data-div-id');
+const res = findNode(currentWs().root, splitId);
+if (!res || res.node.type !== 'split') return;
+const rect = canvasEl.getBoundingClientRect();
+const dividers = [];
+solveLayout(currentWs().root, { x: 0, y: 0, w: rect.width, h: rect.height }, [], dividers);
+const match = dividers.find((d) => d.node.id === splitId);
+if (!match) return;
+const tileEls = new Map();
+canvasEl.querySelectorAll('.bsp-tile').forEach((el) => tileEls.set(el.getAttribute('data-tile-id'), el));
+const divEls = new Map();
+canvasEl.querySelectorAll('.bsp-divider').forEach((el) => divEls.set(el.getAttribute('data-div-id'), el));
+dividerDrag = {
+splitNode: res.node,
+parentRect: match.parentRect,
+canvasRect: rect,
+canvasW: rect.width,
+canvasH: rect.height,
+pointerId: e.pointerId,
+el: divEl,
+tileEls: tileEls,
+divEls: divEls,
+lastX: e.clientX,
+lastY: e.clientY,
+rafId: 0
+};
+canvasEl.classList.add('is-dragging');
+divEl.classList.add('dragging');
+try { divEl.setPointerCapture(e.pointerId); } catch (_) {}
+window.addEventListener('pointermove', onDividerMove, { passive: false });
+window.addEventListener('pointerup', onDividerEnd);
+window.addEventListener('pointercancel', onDividerEnd);
+}
+function onDividerMove(e) {
+const d = dividerDrag;
+if (!d || e.pointerId !== d.pointerId) return;
+if (e.cancelable) e.preventDefault();
+d.lastX = e.clientX;
+d.lastY = e.clientY;
+if (!d.rafId) {
+d.rafId = requestAnimationFrame(() => {
+const cur = dividerDrag;
+if (!cur) return;
+cur.rafId = 0;
+applyDividerRatio(cur);
+});
+}
+}
+function applyDividerRatio(d) {
+if (!d) return;
+const halfGap = GAP / 2;
+let ratio;
+if (d.splitNode.dir === 'v') {
+const usable = Math.max(1, d.parentRect.w - GAP);
+ratio = ((d.lastX - d.canvasRect.left) - d.parentRect.x - halfGap) / usable;
+} else {
+const usable = Math.max(1, d.parentRect.h - GAP);
+ratio = ((d.lastY - d.canvasRect.top) - d.parentRect.y - halfGap) / usable;
+}
+ratio = Math.max(0.25, Math.min(0.75, Math.round(ratio * 100) / 100));
+d.splitNode.ratio = ratio;
+const leaves = [];
+const dividers = [];
+solveLayout(currentWs().root, { x: 0, y: 0, w: d.canvasW, h: d.canvasH }, leaves, dividers);
+lastSolvedLeaves = leaves;
+leaves.forEach((item) => {
+const el = d.tileEls.get(item.node.id);
+if (el) setTileRect(el, item.rect);
+});
+dividers.forEach((dv) => {
+const el = d.divEls.get(dv.node.id);
+if (!el) return;
+el.style.left = dv.x.toFixed(1) + 'px';
+el.style.top = dv.y.toFixed(1) + 'px';
+el.style.width = dv.w.toFixed(1) + 'px';
+el.style.height = dv.h.toFixed(1) + 'px';
+el.setAttribute('aria-valuenow', dv.node.ratio.toFixed(2));
+const pill = el.querySelector('.ratio-pill');
+if (pill) pill.textContent = dv.node.ratio.toFixed(2);
+});
+const label = treeSvg.querySelector('[data-tree-label="' + d.splitNode.id + '"]');
+if (label) label.textContent = (d.splitNode.dir === 'v' ? 'V' : 'H') + ' ' + ratio.toFixed(2);
+renderMiniIcon(leaves, d.canvasW, d.canvasH, currentWs().focusedId);
+}
+function stopDividerDrag(applyFinal) {
+const d = dividerDrag;
+if (!d) return;
+dividerDrag = null;
+if (d.rafId) {
+cancelAnimationFrame(d.rafId);
+d.rafId = 0;
+}
+window.removeEventListener('pointermove', onDividerMove);
+window.removeEventListener('pointerup', onDividerEnd);
+window.removeEventListener('pointercancel', onDividerEnd);
+try {
+if (d.el.hasPointerCapture && d.el.hasPointerCapture(d.pointerId)) {
+d.el.releasePointerCapture(d.pointerId);
+}
+} catch (_) {}
+canvasEl.classList.remove('is-dragging');
+d.el.classList.remove('dragging');
+if (applyFinal) applyDividerRatio(d);
+}
+function onDividerEnd(e) {
+const d = dividerDrag;
+if (!d || e.pointerId !== d.pointerId) return;
+stopDividerDrag(true);
+renderWorkspace();
+}
+canvasEl.addEventListener('pointerdown', (e) => {
+if (dividerDrag) return;
+if (e.pointerType === 'mouse' && e.button !== 0) return;
+const divEl = e.target.closest('.bsp-divider');
+if (divEl) {
+startDividerDrag(e, divEl);
+return;
+}
+const tileEl = e.target.closest('.bsp-tile');
+if (!tileEl) return;
+cancelPendingTileDrag();
+const id = tileEl.getAttribute('data-tile-id');
+const isTouch = e.pointerType === 'touch';
+const ws = currentWs();
+if (!isTouch && ws.focusedId !== id) {
+ws.focusedId = id;
+updateFocusDom();
+}
+pendingTileDrag = {
+id: id,
+pointerId: e.pointerId,
+startX: e.clientX,
+startY: e.clientY,
+touch: isTouch,
+triggered: false
+};
+if (!isTouch) {
+try { canvasEl.setPointerCapture(e.pointerId); } catch (_) {}
+}
+});
+canvasEl.addEventListener('pointermove', (e) => {
+if (!pendingTileDrag || dividerDrag) return;
+if (e.pointerId !== pendingTileDrag.pointerId) return;
+const dx = e.clientX - pendingTileDrag.startX;
+const dy = e.clientY - pendingTileDrag.startY;
+if (pendingTileDrag.touch) {
+if (Math.abs(dy) > Math.abs(dx)) return;
+if (Math.abs(dx) <= 6) return;
+} else if (Math.hypot(dx, dy) <= 6) {
+return;
+}
+if (pendingTileDrag.triggered) return;
+pendingTileDrag.triggered = true;
+const ws = currentWs();
+if (ws.focusedId !== pendingTileDrag.id) {
+ws.focusedId = pendingTileDrag.id;
+updateFocusDom();
+}
+const tileEl = canvasEl.querySelector('.bsp-tile[data-tile-id="' + pendingTileDrag.id + '"]');
+flashLockedTile(tileEl);
+showDragWarning();
+});
+function endTilePointer(e) {
+if (!pendingTileDrag || e.pointerId !== pendingTileDrag.pointerId) return;
+const p = pendingTileDrag;
+pendingTileDrag = null;
+if (e.type === 'pointerup' && p.touch && !p.triggered) {
+const dx = e.clientX - p.startX;
+const dy = e.clientY - p.startY;
+if (Math.abs(dx) <= 6 && Math.abs(dy) <= 6) {
+currentWs().focusedId = p.id;
+updateFocusDom();
+}
+}
+try {
+if (canvasEl.hasPointerCapture && canvasEl.hasPointerCapture(p.pointerId)) {
+canvasEl.releasePointerCapture(p.pointerId);
+}
+} catch (_) {}
+}
+canvasEl.addEventListener('pointerup', endTilePointer);
+canvasEl.addEventListener('pointercancel', endTilePointer);
+// 8. Tree inspector, workspace tabs, controls, keyboard
+function activateTreeTarget(g) {
+if (g.hasAttribute('data-tree-focus')) {
+currentWs().focusedId = g.getAttribute('data-tree-focus');
+updateFocusDom();
+} else if (g.hasAttribute('data-tree-rotate')) {
+cmdRotate(g.getAttribute('data-tree-rotate'));
+}
+}
+treeSvg.addEventListener('click', (e) => {
+const g = e.target.closest('[data-tree-focus], [data-tree-rotate]');
+if (g) activateTreeTarget(g);
+});
+treeSvg.addEventListener('keydown', (e) => {
+if (e.key !== 'Enter' && e.key !== ' ') return;
+const g = e.target.closest('[data-tree-focus], [data-tree-rotate]');
+if (!g) return;
+e.preventDefault();
+activateTreeTarget(g);
+});
+wsBtns.forEach((btn) => {
+btn.addEventListener('click', () => {
+setWorkspace(parseInt(btn.getAttribute('data-ws'), 10));
+});
+});
+document.querySelectorAll('[data-cmd]').forEach((btn) => {
+btn.addEventListener('click', () => {
+const cmd = btn.getAttribute('data-cmd');
+if (cmd === 'new') cmdNew();
+else if (cmd === 'rotate') cmdRotate();
+else if (cmd === 'flip') cmdFlip();
+else if (cmd === 'balance') cmdBalance();
+else if (cmd === 'close') cmdClose();
+});
+});
+window.addEventListener('keydown', (e) => {
+if (e.metaKey || e.ctrlKey || e.altKey) return;
+const t = e.target;
+if (t && (t.isContentEditable || /^(input|textarea|select)$/i.test(t.tagName || ''))) return;
+const code = e.code;
+let handled = true;
+if (code === 'KeyH' || code === 'ArrowLeft') cmdFocusDir('left');
+else if (code === 'KeyL' || code === 'ArrowRight') cmdFocusDir('right');
+else if (code === 'KeyK' || code === 'ArrowUp') cmdFocusDir('up');
+else if (code === 'KeyJ' || code === 'ArrowDown') cmdFocusDir('down');
+else if (code === 'KeyN') cmdNew();
+else if (code === 'KeyR') cmdRotate();
+else if (code === 'KeyS') cmdFlip();
+else if (code === 'KeyB') cmdBalance();
+else if (code === 'KeyX') cmdClose();
+else if (/^(Digit|Numpad)[1-3]$/.test(code)) {
+setWorkspace(parseInt(code.slice(-1), 10) - 1);
+} else {
+handled = false;
+}
+if (handled) e.preventDefault();
+});
+let resizeRaf = 0;
+function scheduleResize() {
+if (resizeRaf) return;
+resizeRaf = requestAnimationFrame(() => {
+resizeRaf = 0;
+if (!dividerDrag) renderWorkspace();
+});
+}
+if (typeof ResizeObserver !== 'undefined') {
+new ResizeObserver(scheduleResize).observe(canvasEl);
+} else {
+window.addEventListener('resize', scheduleResize);
+}
+// 9. Clipboard copy
+function legacyCopy(text) {
+const ta = document.createElement('textarea');
+ta.value = text;
+ta.setAttribute('readonly', '');
+ta.style.position = 'fixed';
+ta.style.left = '-9999px';
+ta.style.top = '0';
+document.body.appendChild(ta);
+ta.select();
+let ok = false;
+try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+document.body.removeChild(ta);
+return ok;
+}
+function copyText(text) {
+if (navigator.clipboard && window.isSecureContext) {
+return navigator.clipboard.writeText(text).catch(() => legacyCopy(text));
+}
+return Promise.resolve(legacyCopy(text));
+}
+document.querySelectorAll('[data-copy]').forEach((btn) => {
+btn.addEventListener('click', () => {
+const el = document.getElementById(btn.getAttribute('data-copy'));
+if (!el) return;
+Promise.resolve(copyText(el.textContent)).then(() => {
+if (!btn._origLabel) btn._origLabel = btn.textContent;
+btn.textContent = 'COPIED';
+btn.classList.add('copied');
+if (btn._copyTimer) clearTimeout(btn._copyTimer);
+btn._copyTimer = setTimeout(() => {
+btn.textContent = btn._origLabel;
+btn.classList.remove('copied');
+btn._copyTimer = 0;
+}, 1200);
+});
+});
+});
+renderWorkspace();
+})();</script>
+</body>
+</html>

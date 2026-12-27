@@ -20,6 +20,56 @@
 
 static char g_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 
+static bool path_has_dotdot_component(const char *path)
+{
+    const char *cursor = path;
+    while (*cursor != '\0') {
+        while (*cursor == '/') {
+            cursor++;
+        }
+        const char *start = cursor;
+        while (*cursor != '\0' && *cursor != '/') {
+            cursor++;
+        }
+        size_t length = (size_t)(cursor - start);
+        if (length == 2 && start[0] == '.' && start[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool validate_socket_parent(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL || slash[1] == '\0') {
+        return false;
+    }
+    char parent[PATH_MAX];
+    size_t parent_len = (size_t)(slash - path);
+    if (parent_len == 0) {
+        parent[0] = '/';
+        parent[1] = '\0';
+    } else {
+        if (parent_len >= sizeof(parent)) {
+            return false;
+        }
+        memcpy(parent, path, parent_len);
+        parent[parent_len] = '\0';
+    }
+    struct stat st;
+    if (lstat(parent, &st) != 0) {
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+        return false;
+    }
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return false;
+    }
+    return true;
+}
+
 static bool resolve_socket_path(char *out, size_t out_size, bool ensure_dir)
 {
     if (out == NULL || out_size == 0) {
@@ -28,12 +78,18 @@ static bool resolve_socket_path(char *out, size_t out_size, bool ensure_dir)
     out[0] = '\0';
     const char *override = getenv("BSPM_SOCKET");
     if (override != NULL && override[0] != '\0') {
-        int n = snprintf(out, out_size, "%s", override);
-        if (n > 0 && (size_t)n < out_size) {
-            return true;
+        size_t length = strlen(override);
+        if (override[0] != '/' ||
+            length >= sizeof(((struct sockaddr_un *)0)->sun_path) ||
+            length >= out_size ||
+            path_has_dotdot_component(override) ||
+            override[length - 1] == '/' ||
+            !validate_socket_parent(override)) {
+            out[0] = '\0';
+            return false;
         }
-        out[0] = '\0';
-        return false;
+        memcpy(out, override, length + 1);
+        return true;
     }
     char dir[PATH_MAX];
     if (!resolve_bspm_dir(dir, sizeof(dir), ensure_dir)) {
@@ -45,6 +101,33 @@ static bool resolve_socket_path(char *out, size_t out_size, bool ensure_dir)
     }
     out[0] = '\0';
     return false;
+}
+
+static void unlink_owned_socket_path(const char *path)
+{
+    if (path == NULL || path[0] == '\0') {
+        return;
+    }
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode) &&
+        st.st_uid == getuid()) {
+        (void)unlink(path);
+    }
+}
+
+static bool remove_existing_socket(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return errno == ENOENT;
+    }
+    if (!S_ISSOCK(st.st_mode) || st.st_uid != getuid()) {
+        return false;
+    }
+    if (unlink(path) != 0) {
+        return errno == ENOENT;
+    }
+    return true;
 }
 
 const char *ipc_socket_path(void)
@@ -1461,6 +1544,13 @@ static void socket_accept_callback(CFSocketRef socket_ref, CFSocketCallBackType 
     if (client_fd < 0) {
         return;
     }
+    uid_t peer_uid = (uid_t)-1;
+    gid_t peer_gid = (gid_t)-1;
+    if (getpeereid(client_fd, &peer_uid, &peer_gid) != 0 ||
+        peer_uid != getuid()) {
+        close(client_fd);
+        return;
+    }
     set_cloexec(client_fd);
 
     int one = 1;
@@ -1470,23 +1560,50 @@ static void socket_accept_callback(CFSocketRef socket_ref, CFSocketCallBackType 
     timeout.tv_usec = 0;
     (void)setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
-    char command[COMMAND_MAX];
-    size_t used = 0;
-    while (used + 1 < sizeof(command)) {
-        ssize_t received = recv(client_fd, command + used, sizeof(command) - 1 - used, 0);
+    char command[COMMAND_MAX + 1];
+    size_t total = 0;
+    bool too_long = false;
+    for (;;) {
+        ssize_t received = recv(client_fd, command + total,
+                                sizeof(command) - total, 0);
         if (received < 0 && errno == EINTR) {
             continue;
         }
-        if (received <= 0) {
+        if (received < 0) {
+            close(client_fd);
+            return;
+        }
+        if (received == 0) {
             break;
         }
-        used += (size_t)received;
-        command[used] = '\0';
-        if (memchr(command, '\n', used) != NULL || memchr(command, '\0', used) != NULL) {
+        total += (size_t)received;
+        size_t terminator = SIZE_MAX;
+        for (size_t i = 0; i < total; i++) {
+            if (command[i] == '\n' || command[i] == '\0') {
+                terminator = i;
+                break;
+            }
+        }
+        if (terminator != SIZE_MAX) {
+            if (terminator >= COMMAND_MAX) {
+                too_long = true;
+            } else {
+                total = terminator;
+            }
+            break;
+        }
+        if (total >= COMMAND_MAX) {
+            too_long = true;
             break;
         }
     }
-    command[used] = '\0';
+    if (too_long) {
+        const char error_msg[] = "err command too long\n";
+        send_all(client_fd, error_msg, sizeof(error_msg) - 1);
+        close(client_fd);
+        return;
+    }
+    command[total] = '\0';
 
     if (is_subscribe_command(command)) {
         subscribe_client(daemon, client_fd);
@@ -1510,7 +1627,10 @@ bool setup_socket_server(Daemon *daemon)
                 sizeof(g_socket_path) - 1);
         return false;
     }
-    (void)unlink(g_socket_path);
+    if (!remove_existing_socket(g_socket_path)) {
+        g_socket_path[0] = '\0';
+        return false;
+    }
 
     CFSocketContext context = {0, daemon, NULL, NULL, NULL};
     CFSocketRef socket_ref = CFSocketCreate(kCFAllocatorDefault, AF_UNIX, SOCK_STREAM, 0,
@@ -1545,18 +1665,38 @@ bool setup_socket_server(Daemon *daemon)
     if (error != kCFSocketSuccess) {
         CFSocketInvalidate(socket_ref);
         CFRelease(socket_ref);
-        (void)unlink(g_socket_path);
+        unlink_owned_socket_path(g_socket_path);
         g_socket_path[0] = '\0';
         return false;
     }
-    (void)chmod(g_socket_path, 0600);
+    struct stat socket_st;
+    if (lstat(g_socket_path, &socket_st) != 0 ||
+        !S_ISSOCK(socket_st.st_mode) ||
+        socket_st.st_uid != getuid()) {
+        CFSocketInvalidate(socket_ref);
+        CFRelease(socket_ref);
+        unlink_owned_socket_path(g_socket_path);
+        g_socket_path[0] = '\0';
+        return false;
+    }
+    if (chmod(g_socket_path, 0600) != 0 ||
+        lstat(g_socket_path, &socket_st) != 0 ||
+        !S_ISSOCK(socket_st.st_mode) ||
+        socket_st.st_uid != getuid() ||
+        (socket_st.st_mode & 077) != 0) {
+        CFSocketInvalidate(socket_ref);
+        CFRelease(socket_ref);
+        unlink_owned_socket_path(g_socket_path);
+        g_socket_path[0] = '\0';
+        return false;
+    }
     set_cloexec(CFSocketGetNative(socket_ref));
 
     CFRunLoopSourceRef source = CFSocketCreateRunLoopSource(kCFAllocatorDefault, socket_ref, 0);
     if (source == NULL) {
         CFSocketInvalidate(socket_ref);
         CFRelease(socket_ref);
-        (void)unlink(g_socket_path);
+        unlink_owned_socket_path(g_socket_path);
         g_socket_path[0] = '\0';
         return false;
     }
@@ -1585,7 +1725,7 @@ void ipc_cleanup_server(Daemon *daemon)
         daemon->server_socket = NULL;
     }
     if (g_socket_path[0] != '\0') {
-        (void)unlink(g_socket_path);
+        unlink_owned_socket_path(g_socket_path);
         g_socket_path[0] = '\0';
     }
 }

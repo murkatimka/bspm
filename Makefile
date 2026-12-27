@@ -5,7 +5,7 @@ FRAMEWORKS := -framework ApplicationServices -framework CoreFoundation -framewor
 BAR_FRAMEWORKS := -framework AppKit
 CODESIGN_IDENTITY ?= bspm-codesign
 
-BSPM_SRCS := bspm.c tracked.c scratchpad.c
+BSPM_SRCS := bspm.c tracked.c scratchpad.c state.c
 BSPM_OBJS := $(BSPM_SRCS:.c=.o)
 BSPM_HDRS := bspm_internal.h tree.h ax.h workspace.h
 

@@ -105,6 +105,15 @@ typedef struct {
 } SavedWindow;
 
 typedef struct {
+    size_t list_index;
+    size_t saved_index;
+    bool has_saved;
+    bool eligible;
+    char title[256];
+    char app_id[128];
+} RestoreOrderEntry;
+
+typedef struct {
     Node *node;
     double ratio;
 } RatioSnapshotEntry;
@@ -219,7 +228,15 @@ typedef struct {
 
 /* Transitional: defined in bspm.c, needed by other modules. */
 Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index);
-void state_save(Daemon *d);
+void id_list_push(WindowIdList *list, uint32_t window_id);
+void collect_leaf_ids_walk(const Node *node, WindowIdList *list);
+bool parse_double_arg(const char *text, double *value);
+bool parse_desktop_arg(const char *text, int *index);
+bool parse_park_corner_arg(const char *text, AxParkCorner *corner);
+const char *park_corner_name(AxParkCorner corner);
+bool parse_park_display_arg(const char *text, int *display);
+void apply_effective_top_padding(Daemon *daemon);
+void sync_ffm_timer(Daemon *daemon);
 void broadcast_status(Daemon *d);
 void snapshot_init(FloatSnapshot *snapshot);
 void snapshot_free(FloatSnapshot *snapshot);
@@ -233,6 +250,21 @@ Node *insert_window(Daemon *daemon, Desktop *desktop, Node *target,
                     bool floating, const TreeRect *floating_rect);
 void focus_window(Daemon *daemon, AXUIElementRef element);
 void update_active_desktop(Daemon *daemon);
+
+/* state.c */
+size_t state_saved_window_count(void);
+SavedWindow *state_saved_window_at(size_t index);
+void resolve_app_id(pid_t pid, char *out, size_t cap);
+bool saved_pid_matches_app(const SavedWindow *saved, pid_t pid,
+                           const char *app_id);
+bool saved_app_matches(const SavedWindow *saved, const char *app_id);
+SavedWindow *find_saved_window(pid_t pid, const char *app_id,
+                               const char *title);
+int compare_restore_order(const void *a, const void *b);
+void sanitize_title(const char *src, char *dst, size_t cap);
+bool resolve_bspm_dir(char *out, size_t out_size, bool ensure_dir);
+void state_save(Daemon *d);
+void state_load(Daemon *d);
 
 /* scratchpad.c */
 bool parse_scratchpad_slot(const char *arg, int *out_slot);

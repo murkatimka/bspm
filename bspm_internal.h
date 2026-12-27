@@ -230,14 +230,8 @@ typedef struct {
 Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index);
 void id_list_push(WindowIdList *list, uint32_t window_id);
 void collect_leaf_ids_walk(const Node *node, WindowIdList *list);
-bool parse_double_arg(const char *text, double *value);
-bool parse_desktop_arg(const char *text, int *index);
-bool parse_park_corner_arg(const char *text, AxParkCorner *corner);
-const char *park_corner_name(AxParkCorner corner);
-bool parse_park_display_arg(const char *text, int *display);
 void apply_effective_top_padding(Daemon *daemon);
 void sync_ffm_timer(Daemon *daemon);
-void broadcast_status(Daemon *d);
 void snapshot_init(FloatSnapshot *snapshot);
 void snapshot_free(FloatSnapshot *snapshot);
 void capture_floating(const Tree *tree, FloatSnapshot *snapshot);
@@ -250,6 +244,54 @@ Node *insert_window(Daemon *daemon, Desktop *desktop, Node *target,
                     bool floating, const TreeRect *floating_rect);
 void focus_window(Daemon *daemon, AXUIElementRef element);
 void update_active_desktop(Daemon *daemon);
+
+size_t count_tiling_leaves(const Node *node);
+bool ascii_case_equal(const char *a, const char *b);
+bool apply_desktop_frames(Daemon *daemon, int desktop_index, bool active);
+double effective_top_padding(const Daemon *daemon);
+bool active_desktop_has_min_size_overflow(Daemon *d);
+void cancel_focus_guard_timers(Daemon *daemon);
+bool sync_windows(Daemon *daemon, bool initial);
+bool resolve_target_node(Daemon *daemon, Desktop *desktop, Node *current,
+                         const char *arg, Node **target);
+void reconfigure_displays(Daemon *daemon);
+void flush_pending_desktop_switch(Daemon *daemon);
+void switch_desktop(Daemon *daemon, int target);
+bool repark_hidden_windows(Daemon *daemon);
+bool resize_focused_node(Daemon *daemon, Desktop *desktop, Node *leaf,
+                         const char *edge, double dx, double dy,
+                         Node **out_ancestor, double *out_prev_ratio);
+double master_stack_usable_height(const Tree *tree, size_t stack_count);
+double master_stack_usable_width(const Tree *tree);
+Node *select_vertical_resize_target(Daemon *daemon, Desktop *desktop);
+void capture_ratio_snapshot(Node *root, RatioSnapshot *snapshot);
+void restore_ratio_snapshot(const RatioSnapshot *snapshot);
+bool move_focused_to_desktop(Daemon *daemon, int target_index);
+void mark_node_floating(Daemon *daemon, Node *node);
+void mark_node_tiled(Daemon *daemon, Node *node);
+void enter_node_fullscreen(Daemon *daemon, Desktop *desktop, Node *node);
+void exit_desktop_fullscreen(Daemon *daemon, Desktop *desktop);
+void ensure_active_focus_after_change(Daemon *daemon,
+                                      uint32_t previous_focus_id);
+bool apply_rule_to_existing_windows(Daemon *daemon, const WindowRule *rule);
+bool reapply_rules_to_existing_windows(Daemon *daemon);
+bool bspmrc_is_executable(void);
+void schedule_bspmrc_launch(Daemon *d);
+void load_default_rules(Daemon *daemon);
+
+/* ipc.c */
+bool setup_socket_server(Daemon *daemon);
+void ipc_cleanup_server(Daemon *daemon);
+const char *ipc_socket_path(void);
+void set_cloexec(int fd);
+void broadcast_status(Daemon *d);
+void broadcast_warning(Daemon *d, const char *msg);
+bool parse_double_arg(const char *text, double *value);
+bool parse_desktop_arg(const char *text, int *index);
+bool parse_direction_arg(const char *text, Direction *direction);
+bool parse_park_corner_arg(const char *text, AxParkCorner *corner);
+const char *park_corner_name(AxParkCorner corner);
+bool parse_park_display_arg(const char *text, int *display);
 
 /* state.c */
 size_t state_saved_window_count(void);

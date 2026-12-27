@@ -10,6 +10,10 @@
 #include <mach-o/dyld.h>
 #include <math.h>
 #include <signal.h>
+#include <crt_externs.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/stat.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -3013,68 +3017,228 @@ bool reapply_rules_to_existing_windows(Daemon *daemon)
     return affected_active;
 }
 
-bool bspmrc_is_executable(void)
+static bool validate_bspmrc_dir(const char *path, uid_t uid)
 {
-    const char *home = getenv("HOME");
-    if (home == NULL || home[0] == '\0') {
+    struct stat st;
+    return lstat(path, &st) == 0 &&
+           S_ISDIR(st.st_mode) &&
+           st.st_uid == uid &&
+           (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
+static bool validate_bspmrc_path(char *out, size_t out_size)
+{
+    if (out == NULL || out_size == 0) {
         return false;
     }
+    out[0] = '\0';
+
+    const char *home = getenv("HOME");
+    if (home == NULL || home[0] != '/') {
+        return false;
+    }
+    size_t home_len = strlen(home);
+    while (home_len > 1 && home[home_len - 1] == '/') {
+        home_len--;
+    }
+    if (home_len >= PATH_MAX) {
+        return false;
+    }
+    const char *sep = (home_len == 1 && home[0] == '/') ? "" : "/";
+
+    char config_dir[PATH_MAX];
+    int written = snprintf(config_dir, sizeof(config_dir), "%.*s%s.config",
+                           (int)home_len, home, sep);
+    if (written <= 0 || (size_t)written >= sizeof(config_dir)) {
+        return false;
+    }
+    uid_t uid = getuid();
+    if (!validate_bspmrc_dir(config_dir, uid)) {
+        return false;
+    }
+
+    char bspm_dir[PATH_MAX];
+    written = snprintf(bspm_dir, sizeof(bspm_dir), "%s/bspm", config_dir);
+    if (written <= 0 || (size_t)written >= sizeof(bspm_dir)) {
+        return false;
+    }
+    if (!validate_bspmrc_dir(bspm_dir, uid)) {
+        return false;
+    }
+
     char script_path[PATH_MAX];
-    int written = snprintf(script_path, sizeof(script_path),
-                           "%s/.config/bspm/bspmrc", home);
+    written = snprintf(script_path, sizeof(script_path), "%s/bspmrc", bspm_dir);
     if (written <= 0 || (size_t)written >= sizeof(script_path)) {
         return false;
     }
-    return access(script_path, X_OK) == 0;
+    struct stat st;
+    if (lstat(script_path, &st) != 0 ||
+        !S_ISREG(st.st_mode) ||
+        st.st_uid != uid ||
+        (st.st_mode & S_IXUSR) == 0 ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return false;
+    }
+    if ((size_t)written >= out_size) {
+        return false;
+    }
+    memcpy(out, script_path, (size_t)written + 1);
+    return true;
+}
+
+bool bspmrc_is_executable(void)
+{
+    char script_path[PATH_MAX];
+    return validate_bspmrc_path(script_path, sizeof(script_path));
 }
 
 static void launch_bspmrc(void)
 {
-    const char *home = getenv("HOME");
-    if (home == NULL || home[0] == '\0') {
-        return;
-    }
     char script_path[PATH_MAX];
-    int written = snprintf(script_path, sizeof(script_path),
-                           "%s/.config/bspm/bspmrc", home);
-    if (written <= 0 || (size_t)written >= sizeof(script_path)) {
+    if (!validate_bspmrc_path(script_path, sizeof(script_path))) {
         return;
     }
-    if (access(script_path, X_OK) != 0) {
-        return;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        return;
-    }
-    if (pid != 0) {
-        return;
-    }
-    (void)signal(SIGCHLD, SIG_DFL);
-    (void)signal(SIGPIPE, SIG_DFL);
+
+    char *path_entry = NULL;
+    char **child_env = NULL;
+    size_t env_out = 0;
+    posix_spawnattr_t attr;
+    bool attr_init = false;
+    posix_spawn_file_actions_t actions;
+    bool actions_init = false;
 
     char exe_path[PATH_MAX];
     uint32_t size = (uint32_t)sizeof(exe_path);
     if (_NSGetExecutablePath(exe_path, &size) == 0) {
-        char *dir = dirname(exe_path);
-        if (dir != NULL && dir[0] != '\0') {
-            const char *old_path = getenv("PATH");
-            char new_path[PATH_MAX * 2];
-            int path_len;
-            if (old_path != NULL && old_path[0] != '\0') {
-                path_len = snprintf(new_path, sizeof(new_path), "%s:%s",
-                                    dir, old_path);
+        exe_path[sizeof(exe_path) - 1] = '\0';
+        char *slash = strrchr(exe_path, '/');
+        if (slash != NULL) {
+            if (slash == exe_path) {
+                exe_path[1] = '\0';
             } else {
-                path_len = snprintf(new_path, sizeof(new_path), "%s", dir);
+                *slash = '\0';
             }
-            if (path_len > 0 && (size_t)path_len < sizeof(new_path)) {
-                (void)setenv("PATH", new_path, 1);
+            const char *dir = exe_path;
+            if (dir[0] != '\0') {
+                const char *old_path = getenv("PATH");
+                size_t dir_len = strlen(dir);
+                size_t old_len = (old_path != NULL && old_path[0] != '\0')
+                                     ? strlen(old_path)
+                                     : 0;
+                if (dir_len > SIZE_MAX - 7 || old_len > SIZE_MAX - 7 - dir_len) {
+                    goto cleanup;
+                }
+                size_t entry_cap = (old_len > 0)
+                                       ? (5 + dir_len + 1 + old_len + 1)
+                                       : (5 + dir_len + 1);
+                path_entry = malloc(entry_cap);
+                if (path_entry == NULL) {
+                    goto cleanup;
+                }
+                int path_len;
+                if (old_path != NULL && old_path[0] != '\0') {
+                    path_len = snprintf(path_entry, entry_cap, "PATH=%s:%s",
+                                        dir, old_path);
+                } else {
+                    path_len = snprintf(path_entry, entry_cap, "PATH=%s", dir);
+                }
+                if (path_len <= 0 || (size_t)path_len >= entry_cap) {
+                    goto cleanup;
+                }
             }
         }
     }
+
+    char **parent_env = *_NSGetEnviron();
+    size_t env_count = 0;
+    if (parent_env != NULL) {
+        while (parent_env[env_count] != NULL) {
+            env_count++;
+        }
+    }
+    if (env_count > SIZE_MAX - 2) {
+        goto cleanup;
+    }
+    child_env = calloc(env_count + 2, sizeof(*child_env));
+    if (child_env == NULL) {
+        goto cleanup;
+    }
+    bool path_replaced = false;
+    for (size_t i = 0; i < env_count; i++) {
+        const char *entry = parent_env[i];
+        if (strncmp(entry, "PATH=", 5) == 0) {
+            if (path_replaced) {
+                continue;
+            }
+            const char *src_entry = (path_entry != NULL) ? path_entry : entry;
+            char *dup = strdup(src_entry);
+            if (dup == NULL) {
+                goto cleanup;
+            }
+            child_env[env_out++] = dup;
+            path_replaced = true;
+            continue;
+        }
+        char *dup = strdup(entry);
+        if (dup == NULL) {
+            goto cleanup;
+        }
+        child_env[env_out++] = dup;
+    }
+    if (path_entry != NULL && !path_replaced) {
+        char *dup = strdup(path_entry);
+        if (dup == NULL) {
+            goto cleanup;
+        }
+        child_env[env_out++] = dup;
+    }
+    child_env[env_out] = NULL;
+
+    if (posix_spawnattr_init(&attr) != 0) {
+        goto cleanup;
+    }
+    attr_init = true;
+
+    sigset_t default_sigs;
+    (void)sigemptyset(&default_sigs);
+    (void)sigaddset(&default_sigs, SIGCHLD);
+    (void)sigaddset(&default_sigs, SIGPIPE);
+    if (posix_spawnattr_setsigdefault(&attr, &default_sigs) != 0 ||
+        posix_spawnattr_setflags(&attr, (short)(POSIX_SPAWN_SETSIGDEF |
+                                                POSIX_SPAWN_CLOEXEC_DEFAULT)) != 0) {
+        goto cleanup;
+    }
+
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        goto cleanup;
+    }
+    actions_init = true;
+
+    if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
+                                         O_RDONLY, 0) != 0 ||
+        posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO) != 0 ||
+        posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO) != 0) {
+        goto cleanup;
+    }
+
+    pid_t pid = 0;
     char *const args[] = {"/bin/sh", script_path, NULL};
-    execv("/bin/sh", args);
-    _exit(127);
+    (void)posix_spawn(&pid, "/bin/sh", &actions, &attr, args, child_env);
+
+cleanup:
+    if (actions_init) {
+        (void)posix_spawn_file_actions_destroy(&actions);
+    }
+    if (attr_init) {
+        (void)posix_spawnattr_destroy(&attr);
+    }
+    if (child_env != NULL) {
+        for (size_t i = 0; i < env_out; i++) {
+            free(child_env[i]);
+        }
+        free(child_env);
+    }
+    free(path_entry);
 }
 
 static void bspmrc_timer_cb(CFRunLoopTimerRef timer, void *info)

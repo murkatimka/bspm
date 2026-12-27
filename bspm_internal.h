@@ -217,9 +217,34 @@ typedef struct {
     size_t capacity;
 } WindowIdList;
 
-/* Transitional: defined in bspm.c, needed by tracked.c. */
+/* Transitional: defined in bspm.c, needed by other modules. */
 Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index);
+void state_save(Daemon *d);
+void broadcast_status(Daemon *d);
+void snapshot_init(FloatSnapshot *snapshot);
+void snapshot_free(FloatSnapshot *snapshot);
+void capture_floating(const Tree *tree, FloatSnapshot *snapshot);
+void restore_floating(Tree *tree, const FloatSnapshot *snapshot);
+Node *desktop_insert_target(Desktop *desktop);
+void desktop_set_focus(Desktop *desktop, uint32_t window_id);
+Node *desktop_focused_node(Desktop *desktop);
+Node *insert_window(Daemon *daemon, Desktop *desktop, Node *target,
+                    uint32_t window_id, AXUIElementRef element,
+                    bool floating, const TreeRect *floating_rect);
+void focus_window(Daemon *daemon, AXUIElementRef element);
+void update_active_desktop(Daemon *daemon);
+
+/* scratchpad.c */
+bool parse_scratchpad_slot(const char *arg, int *out_slot);
 int scratchpad_find_by_window_id(const Daemon *daemon, uint32_t window_id);
+int scratchpad_find_by_ax(const Daemon *daemon, AXUIElementRef element);
+void scratchpad_clear_slot(Daemon *daemon, int slot);
+bool scratchpad_park_slot(Daemon *daemon, int slot);
+bool scratchpad_show_slot(Daemon *daemon, int slot);
+bool scratchpad_unmark_slot(Daemon *daemon, int slot);
+bool scratchpad_mark_focused(Daemon *daemon, int slot);
+void scratchpad_on_display_reconfig(Daemon *daemon);
+void scratchpad_restore_all_visible(Daemon *daemon);
 
 /* tracked.c */
 void tracked_set(Daemon *daemon, uint32_t window_id, pid_t pid);

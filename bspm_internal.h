@@ -231,7 +231,6 @@ Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index)
 void id_list_push(WindowIdList *list, uint32_t window_id);
 void collect_leaf_ids_walk(const Node *node, WindowIdList *list);
 void apply_effective_top_padding(Daemon *daemon);
-void sync_ffm_timer(Daemon *daemon);
 void snapshot_init(FloatSnapshot *snapshot);
 void snapshot_free(FloatSnapshot *snapshot);
 void capture_floating(const Tree *tree, FloatSnapshot *snapshot);
@@ -250,7 +249,6 @@ bool ascii_case_equal(const char *a, const char *b);
 bool apply_desktop_frames(Daemon *daemon, int desktop_index, bool active);
 double effective_top_padding(const Daemon *daemon);
 bool active_desktop_has_min_size_overflow(Daemon *d);
-void cancel_focus_guard_timers(Daemon *daemon);
 bool sync_windows(Daemon *daemon, bool initial);
 bool resolve_target_node(Daemon *daemon, Desktop *desktop, Node *current,
                          const char *arg, Node **target);
@@ -278,6 +276,55 @@ bool reapply_rules_to_existing_windows(Daemon *daemon);
 bool bspmrc_is_executable(void);
 void schedule_bspmrc_launch(Daemon *d);
 void load_default_rules(Daemon *daemon);
+void cancel_resize_timer(Daemon *d);
+void cancel_move_timer(Daemon *d);
+void remove_window_node(Daemon *daemon, int desktop_index, Node *node);
+Node *find_node_by_ax_element(Daemon *daemon, AXUIElementRef element,
+                              int *desktop_index);
+bool node_is_visible_window(Daemon *daemon, Node *node);
+bool active_desktop_has_visible_window(Daemon *daemon);
+pid_t node_pid(Daemon *daemon, Node *node);
+void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
+                               pid_t event_pid, bool is_app_activation);
+void handle_window_moved(Daemon *daemon, AXUIElementRef element);
+void handle_window_resized(Daemon *daemon, AXUIElementRef element);
+bool repark_inactive_desktop_walk(Daemon *daemon, Node *node);
+
+/* events.c */
+void cleanup_signals(Daemon *daemon);
+void detach_node_notifications(Daemon *daemon, Node *node, pid_t pid);
+bool rebind_node_ax_ref(Daemon *daemon, Node *node,
+                        AXUIElementRef element, pid_t pid);
+void unobserve_window(Daemon *daemon, Node *node);
+void observe_window(Daemon *daemon, uint32_t window_id, pid_t pid,
+                    AXUIElementRef element);
+void unobserve_all_walk(Daemon *daemon, Node *node);
+void cancel_pending_focus_desktop_timer(Daemon *daemon);
+void cancel_focus_guard_timers(Daemon *daemon);
+bool schedule_pending_focus_desktop_timer(Daemon *daemon, uint32_t window_id,
+                                          int desktop_index, pid_t pid,
+                                          CFAbsoluteTime now);
+void record_window_destroyed(Daemon *daemon, pid_t pid);
+void cancel_retry_sync_timer(Daemon *daemon);
+void request_retry_sync(Daemon *daemon, double delay);
+void cancel_display_reconfig_timer(Daemon *daemon);
+void display_reconfig_callback(CGDirectDisplayID display,
+                               CGDisplayChangeSummaryFlags flags,
+                               void *user_info);
+void cancel_ffm_timer(Daemon *daemon);
+void sync_ffm_timer(Daemon *daemon);
+bool setup_signals(Daemon *daemon);
+bool daemon_display_unavailable(const Daemon *daemon);
+void ws_on_app_launch(pid_t pid, void *ctx);
+void ws_on_app_activate(pid_t pid, void *ctx);
+void ws_on_app_hide(pid_t pid, void *ctx);
+void ws_on_app_unhide(pid_t pid, void *ctx);
+void ws_on_sleep(void *ctx);
+void ws_on_wake(void *ctx);
+void ws_on_screen_lock(void *ctx);
+void ws_on_screen_unlock(void *ctx);
+bool setup_scan_timer(Daemon *daemon);
+void cleanup_scan_timer(Daemon *daemon);
 
 /* ipc.c */
 bool setup_socket_server(Daemon *daemon);

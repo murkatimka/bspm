@@ -63,9 +63,27 @@ bool ax_move_resize(AXUIElementRef window, CGRect frame);
 /* Move only the window position (no size read or write). */
 bool ax_move_only(AXUIElementRef window, double x, double y);
 
+/*
+ * Timeout-aware AX helpers. Every created element uses the centralized 0.15s
+ * messaging timeout; ax_copy_attribute_value also applies it to elements
+ * supplied by observers before reading the attribute.
+ */
+AXUIElementRef ax_create_application(pid_t pid);
+AXUIElementRef ax_create_system_wide(void);
+AXError ax_copy_attribute_value(AXUIElementRef element, CFStringRef attribute,
+                                CFTypeRef *out_value);
+
 /* Batch EUI disable/restore operations across multiple window moves. */
 void ax_batch_begin(void);
 void ax_batch_end(void);
+
+/*
+ * Pending EUI=true restore queue. These functions retry restores that were
+ * throttled, timed out, or deferred past the batch time budget. Call
+ * ax_flush_pending_eui_restores from an existing timer when count > 0.
+ */
+size_t ax_pending_eui_restore_count(void);
+size_t ax_flush_pending_eui_restores(void);
 
 typedef enum {
     AX_WIN_STANDARD = 0,    /* Normal window, safe to tile. */

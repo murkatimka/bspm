@@ -1,7 +1,9 @@
 #include "ax.h"
 
+#include <errno.h>
 #include <libproc.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,10 @@
 #define AX_EUI_CACHE_CAP 64
 #define AX_EUI_CACHE_TTL 10.0
 #define AX_BATCH_EUI_MAX 16
+#define AX_PENDING_EUI_MAX 16
+#define AX_PENDING_EUI_MAX_RETRIES 5
+#define AX_BATCH_RESTORE_BUDGET_SEC 0.30
+#define AX_FLUSH_RESTORE_BUDGET_SEC 0.30
 #define AX_PARK_DISPLAY_MAX 16
 
 static const CFStringRef kAxNotifications[] = {
@@ -93,18 +99,34 @@ static void ax_note_error_for_element(AXUIElementRef element, AXError err)
     }
 }
 
-static AXError ax_copy_attribute(AXUIElementRef element, CFStringRef attribute,
-                                 CFTypeRef *out_value)
+static void ax_set_messaging_timeout(AXUIElementRef ref);
+
+AXError ax_copy_attribute_value(AXUIElementRef element, CFStringRef attribute,
+                                CFTypeRef *out_value)
 {
+    if (element == NULL || attribute == NULL || out_value == NULL) {
+        return kAXErrorIllegalArgument;
+    }
+    ax_set_messaging_timeout(element);
     AXError err = AXUIElementCopyAttributeValue(element, attribute, out_value);
     ax_note_error_for_element(element, err);
     return err;
+}
+
+static AXError ax_copy_attribute(AXUIElementRef element, CFStringRef attribute,
+                                 CFTypeRef *out_value)
+{
+    return ax_copy_attribute_value(element, attribute, out_value);
 }
 
 static AXError ax_copy_attribute_pid(AXUIElementRef element,
                                      CFStringRef attribute,
                                      CFTypeRef *out_value, pid_t pid)
 {
+    if (element == NULL || attribute == NULL || out_value == NULL) {
+        return kAXErrorIllegalArgument;
+    }
+    ax_set_messaging_timeout(element);
     AXError err = AXUIElementCopyAttributeValue(element, attribute, out_value);
     if (err == kAXErrorCannotComplete) {
         ax_pid_record_error(pid, err);
@@ -151,6 +173,61 @@ typedef struct {
 
 static AxEuiCache g_eui_cache[64];
 
+typedef struct {
+    pid_t pid;
+    unsigned retries;
+} AxPendingEui;
+
+static AxPendingEui g_pending_eui[AX_PENDING_EUI_MAX];
+
+static bool ax_pending_eui_contains(pid_t pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    for (size_t i = 0; i < AX_PENDING_EUI_MAX; i++) {
+        if (g_pending_eui[i].pid == pid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ax_pending_eui_enqueue(pid_t pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    size_t slot = AX_PENDING_EUI_MAX;
+    for (size_t i = 0; i < AX_PENDING_EUI_MAX; i++) {
+        if (g_pending_eui[i].pid == pid) {
+            return true;
+        }
+        if (g_pending_eui[i].pid <= 0 && slot == AX_PENDING_EUI_MAX) {
+            slot = i;
+        }
+    }
+    if (slot == AX_PENDING_EUI_MAX) {
+        return false;
+    }
+    g_pending_eui[slot].pid = pid;
+    g_pending_eui[slot].retries = 0;
+    return true;
+}
+
+static void ax_pending_eui_remove(pid_t pid)
+{
+    if (pid <= 0) {
+        return;
+    }
+    for (size_t i = 0; i < AX_PENDING_EUI_MAX; i++) {
+        if (g_pending_eui[i].pid == pid) {
+            g_pending_eui[i].pid = 0;
+            g_pending_eui[i].retries = 0;
+        }
+    }
+}
+
 static AxEuiCache *ax_eui_cache_slot(pid_t pid, CFAbsoluteTime now)
 {
     for (size_t i = 0; i < AX_EUI_CACHE_CAP; i++) {
@@ -182,6 +259,10 @@ static bool ax_eui_cache_lookup(pid_t pid, CFAbsoluteTime now,
         }
         CFAbsoluteTime age = now - g_eui_cache[i].checked_at;
         if (age >= 0.0 && age < AX_EUI_CACHE_TTL) {
+            if (!g_eui_cache[i].has_eui &&
+                ax_pending_eui_contains(pid)) {
+                return false;
+            }
             if (out_has_eui != NULL) {
                 *out_has_eui = g_eui_cache[i].has_eui;
             }
@@ -195,6 +276,9 @@ static bool ax_eui_cache_lookup(pid_t pid, CFAbsoluteTime now,
 static void ax_eui_cache_store(pid_t pid, bool has_eui, CFAbsoluteTime now)
 {
     if (pid <= 0) {
+        return;
+    }
+    if (!has_eui && ax_pending_eui_contains(pid)) {
         return;
     }
     AxEuiCache *entry = ax_eui_cache_slot(pid, now);
@@ -243,11 +327,18 @@ static void ax_set_messaging_timeout(AXUIElementRef ref)
     }
 }
 
-static AXUIElementRef ax_create_application(pid_t pid)
+AXUIElementRef ax_create_application(pid_t pid)
 {
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     ax_set_messaging_timeout(app);
     return app;
+}
+
+AXUIElementRef ax_create_system_wide(void)
+{
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    ax_set_messaging_timeout(system);
+    return system;
 }
 
 bool ax_pid_is_hidden(pid_t pid)
@@ -290,6 +381,12 @@ static void ax_eui_finish_disable(pid_t pid, AXUIElementRef app,
             *out_restore_app = app;
             return;
         }
+        if (!ax_pending_eui_enqueue(pid)) {
+            (void)ax_set_attribute_pid(app, CFSTR("AXEnhancedUserInterface"),
+                                       kCFBooleanTrue, pid);
+            CFRelease(app);
+            return;
+        }
     }
     CFRelease(app);
 }
@@ -300,6 +397,9 @@ static void ax_eui_disable(pid_t pid, AXUIElementRef *out_restore_app)
         *out_restore_app = NULL;
     }
     if (pid <= 0 || ax_batch_contains_pid(pid)) {
+        return;
+    }
+    if (ax_pid_is_throttled(pid)) {
         return;
     }
 
@@ -374,38 +474,169 @@ void ax_batch_end(void)
         return;
     }
 
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    bool stop_attempts = false;
     for (size_t i = 0; i < g_batch_eui_count; i++) {
         pid_t pid = g_batch_eui_pids[i];
         if (pid <= 0) {
             continue;
         }
+        if (stop_attempts ||
+            CFAbsoluteTimeGetCurrent() - start >= AX_BATCH_RESTORE_BUDGET_SEC) {
+            stop_attempts = true;
+            ax_eui_cache_invalidate(pid);
+            (void)ax_pending_eui_enqueue(pid);
+            continue;
+        }
         if (ax_pid_is_throttled(pid)) {
             ax_eui_cache_invalidate(pid);
+            (void)ax_pending_eui_enqueue(pid);
             continue;
         }
         AXUIElementRef app = ax_create_application(pid);
         if (app == NULL) {
+            ax_eui_cache_invalidate(pid);
+            (void)ax_pending_eui_enqueue(pid);
             continue;
         }
         AXError err = ax_set_attribute_pid(app, CFSTR("AXEnhancedUserInterface"),
                                            kCFBooleanTrue, pid);
-        if (err == kAXErrorCannotComplete) {
-            ax_pid_record_error(pid, err);
-            ax_eui_cache_invalidate(pid);
-        }
         CFRelease(app);
+        if (err == kAXErrorSuccess) {
+            ax_pending_eui_remove(pid);
+            ax_eui_cache_store(pid, true, CFAbsoluteTimeGetCurrent());
+        } else if (err == kAXErrorInvalidUIElement) {
+            ax_pending_eui_remove(pid);
+            ax_eui_cache_invalidate(pid);
+        } else {
+            ax_eui_cache_invalidate(pid);
+            (void)ax_pending_eui_enqueue(pid);
+            if (err == kAXErrorCannotComplete) {
+                stop_attempts = true;
+            }
+        }
     }
     g_batch_eui_count = 0;
 }
 
 static void ax_restore_eui(pid_t pid, AXUIElementRef restore_app)
 {
-    if (restore_app != NULL) {
-        (void)ax_set_attribute_pid(restore_app,
-                                   CFSTR("AXEnhancedUserInterface"),
-                                   kCFBooleanTrue, pid);
-        CFRelease(restore_app);
+    if (restore_app == NULL) {
+        return;
     }
+    AXError err = ax_set_attribute_pid(restore_app,
+                                       CFSTR("AXEnhancedUserInterface"),
+                                       kCFBooleanTrue, pid);
+    CFRelease(restore_app);
+    if (err == kAXErrorSuccess) {
+        ax_pending_eui_remove(pid);
+        ax_eui_cache_store(pid, true, CFAbsoluteTimeGetCurrent());
+    } else if (err == kAXErrorInvalidUIElement) {
+        ax_pending_eui_remove(pid);
+        ax_eui_cache_invalidate(pid);
+    } else {
+        ax_eui_cache_invalidate(pid);
+        (void)ax_pending_eui_enqueue(pid);
+    }
+}
+
+size_t ax_pending_eui_restore_count(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < AX_PENDING_EUI_MAX; i++) {
+        if (g_pending_eui[i].pid > 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static bool ax_pid_is_dead(pid_t pid)
+{
+    if (pid <= 0) {
+        return true;
+    }
+    return kill(pid, 0) != 0 && errno == ESRCH;
+}
+
+size_t ax_flush_pending_eui_restores(void)
+{
+    pid_t pids[AX_PENDING_EUI_MAX];
+    size_t count = 0;
+    for (size_t i = 0; i < AX_PENDING_EUI_MAX; i++) {
+        if (g_pending_eui[i].pid > 0) {
+            pids[count++] = g_pending_eui[i].pid;
+        }
+    }
+    if (count == 0) {
+        return 0;
+    }
+
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    bool stop_attempts = false;
+    size_t restored = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        pid_t pid = pids[i];
+        AxPendingEui *entry = NULL;
+        for (size_t j = 0; j < AX_PENDING_EUI_MAX; j++) {
+            if (g_pending_eui[j].pid == pid) {
+                entry = &g_pending_eui[j];
+                break;
+            }
+        }
+        if (entry == NULL) {
+            continue;
+        }
+        if (ax_pid_is_dead(pid)) {
+            ax_pending_eui_remove(pid);
+            ax_eui_cache_invalidate(pid);
+            continue;
+        }
+        if (stop_attempts ||
+            CFAbsoluteTimeGetCurrent() - start >= AX_FLUSH_RESTORE_BUDGET_SEC) {
+            continue;
+        }
+        if (ax_pid_is_throttled(pid)) {
+            entry->retries++;
+            if (entry->retries >= AX_PENDING_EUI_MAX_RETRIES) {
+                ax_pending_eui_remove(pid);
+                ax_eui_cache_invalidate(pid);
+            }
+            continue;
+        }
+        AXUIElementRef app = ax_create_application(pid);
+        if (app == NULL) {
+            entry->retries++;
+            if (entry->retries >= AX_PENDING_EUI_MAX_RETRIES) {
+                ax_pending_eui_remove(pid);
+                ax_eui_cache_invalidate(pid);
+            }
+            continue;
+        }
+        AXError err = ax_set_attribute_pid(app, CFSTR("AXEnhancedUserInterface"),
+                                           kCFBooleanTrue, pid);
+        CFRelease(app);
+        if (err == kAXErrorSuccess) {
+            ax_pending_eui_remove(pid);
+            ax_eui_cache_store(pid, true, CFAbsoluteTimeGetCurrent());
+            restored++;
+        } else if (err == kAXErrorInvalidUIElement ||
+                   err == kAXErrorIllegalArgument) {
+            ax_pending_eui_remove(pid);
+            ax_eui_cache_invalidate(pid);
+        } else {
+            ax_eui_cache_invalidate(pid);
+            entry->retries++;
+            if (entry->retries >= AX_PENDING_EUI_MAX_RETRIES) {
+                ax_pending_eui_remove(pid);
+            }
+            if (err == kAXErrorCannotComplete) {
+                stop_attempts = true;
+            }
+        }
+    }
+    return restored;
 }
 
 bool ax_check_permissions(void)

@@ -35,6 +35,7 @@
 #define DEFAULT_TOP_PADDING 38.0
 #define MAX_LIVE_WINDOWS 1024
 #define MAX_TRACKED MAX_LIVE_WINDOWS
+#define MAX_TRACKED_TABLE (MAX_LIVE_WINDOWS + SCRATCHPAD_SLOTS * 2)
 #define MAX_RATIO_SNAPSHOT 64
 #define LAYOUT_EVENT_COOLDOWN_SEC 0.25
 #define SELF_APPLY_GUARD_SEC 0.15
@@ -630,7 +631,7 @@ static void ws_on_app_activate(pid_t pid, void *ctx)
     if (!daemon_display_unavailable(daemon) &&
         !daemon->is_applying_layout &&
         CFAbsoluteTimeGetCurrent() >= daemon->ignore_layout_events_until) {
-        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        AXUIElementRef app = ax_create_application(pid);
         if (app != NULL) {
             update_focus_from_element(daemon, app, pid, true);
             CFRelease(app);
@@ -714,6 +715,22 @@ static void ws_on_screen_unlock(void *ctx)
     }
 }
 
+static void tracked_prune_stale(Daemon *daemon)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < daemon->tracked_count; i++) {
+        uint32_t window_id = daemon->tracked[i].window_id;
+        if (find_node_anywhere(daemon, window_id, NULL) != NULL ||
+            scratchpad_find_by_window_id(daemon, window_id) >= 0) {
+            if (kept != i) {
+                daemon->tracked[kept] = daemon->tracked[i];
+            }
+            kept++;
+        }
+    }
+    daemon->tracked_count = kept;
+}
+
 static void tracked_set(Daemon *daemon, uint32_t window_id, pid_t pid)
 {
     for (size_t i = 0; i < daemon->tracked_count; i++) {
@@ -723,14 +740,27 @@ static void tracked_set(Daemon *daemon, uint32_t window_id, pid_t pid)
         }
     }
     if (daemon->tracked_count == daemon->tracked_capacity) {
-        size_t new_capacity = daemon->tracked_capacity == 0 ? 32 : daemon->tracked_capacity * 2;
-        TrackedWindow *grown = realloc(daemon->tracked, new_capacity * sizeof(*grown));
-        if (grown == NULL) {
-            fprintf(stderr, "bspm: failed to grow tracked window table\n");
-            return;
+        tracked_prune_stale(daemon);
+        if (daemon->tracked_count == daemon->tracked_capacity) {
+            if (daemon->tracked_capacity >= MAX_TRACKED_TABLE) {
+                fprintf(stderr, "bspm: tracked window table is full\n");
+                return;
+            }
+            size_t new_capacity = daemon->tracked_capacity == 0
+                                      ? 32
+                                      : daemon->tracked_capacity * 2;
+            if (new_capacity > MAX_TRACKED_TABLE) {
+                new_capacity = MAX_TRACKED_TABLE;
+            }
+            TrackedWindow *grown =
+                realloc(daemon->tracked, new_capacity * sizeof(*grown));
+            if (grown == NULL) {
+                fprintf(stderr, "bspm: failed to grow tracked window table\n");
+                return;
+            }
+            daemon->tracked = grown;
+            daemon->tracked_capacity = new_capacity;
         }
-        daemon->tracked = grown;
-        daemon->tracked_capacity = new_capacity;
     }
     daemon->tracked[daemon->tracked_count].window_id = window_id;
     daemon->tracked[daemon->tracked_count].pid = pid;
@@ -1544,8 +1574,8 @@ static bool app_focused_window_is_tracked(Daemon *daemon,
     }
     CFTypeRef focused_ref = NULL;
     if (element != NULL &&
-        AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute,
-                                      &focused_ref) == kAXErrorSuccess &&
+        ax_copy_attribute_value(element, kAXFocusedWindowAttribute,
+                                &focused_ref) == kAXErrorSuccess &&
         focused_ref != NULL) {
         bool found = false;
         if (CFGetTypeID(focused_ref) == AXUIElementGetTypeID()) {
@@ -1564,12 +1594,12 @@ static bool app_focused_window_is_tracked(Daemon *daemon,
     if (pid <= 0) {
         return false;
     }
-    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    AXUIElementRef app = ax_create_application(pid);
     if (app == NULL) {
         return false;
     }
-    AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute,
-                                                &focused_ref);
+    AXError err = ax_copy_attribute_value(app, kAXFocusedWindowAttribute,
+                                          &focused_ref);
     CFRelease(app);
     bool found = false;
     if (err == kAXErrorSuccess && focused_ref != NULL) {
@@ -1804,14 +1834,14 @@ static bool schedule_pending_focus_desktop_timer(Daemon *d, uint32_t window_id,
 
 static pid_t systemwide_frontmost_pid(void)
 {
-    AXUIElementRef system = AXUIElementCreateSystemWide();
+    AXUIElementRef system = ax_create_system_wide();
     if (system == NULL) {
         return 0;
     }
     CFTypeRef app_ref = NULL;
     pid_t pid = 0;
-    if (AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute,
-                                      &app_ref) == kAXErrorSuccess &&
+    if (ax_copy_attribute_value(system, kAXFocusedApplicationAttribute,
+                                &app_ref) == kAXErrorSuccess &&
         app_ref != NULL &&
         CFGetTypeID(app_ref) == AXUIElementGetTypeID()) {
         (void)AXUIElementGetPid((AXUIElementRef)app_ref, &pid);
@@ -1846,11 +1876,11 @@ static void destroy_focus_timer_cb(CFRunLoopTimerRef timer, void *info)
     }
 
     bool wrong_focus = true;
-    AXUIElementRef app = AXUIElementCreateApplication(front_pid);
+    AXUIElementRef app = ax_create_application(front_pid);
     if (app != NULL) {
         CFTypeRef window_ref = NULL;
-        if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute,
-                                          &window_ref) == kAXErrorSuccess &&
+        if (ax_copy_attribute_value(app, kAXFocusedWindowAttribute,
+                                    &window_ref) == kAXErrorSuccess &&
             window_ref != NULL &&
             CFGetTypeID(window_ref) == AXUIElementGetTypeID()) {
             int desktop_index = -1;
@@ -1915,8 +1945,9 @@ static void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
 
     if (found == NULL) {
         CFTypeRef focused_ref = NULL;
-        AXError error = AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute,
-                                                      &focused_ref);
+        AXError error = ax_copy_attribute_value(element,
+                                                kAXFocusedWindowAttribute,
+                                                &focused_ref);
         if (error == kAXErrorSuccess && focused_ref != NULL &&
             CFGetTypeID(focused_ref) == AXUIElementGetTypeID()) {
             for (int i = 0; i < DESKTOP_COUNT; i++) {
@@ -2985,6 +3016,9 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
                                    ? daemon->scratchpads[sp_slot].pid
                                    : destroyed_pid;
                 scratchpad_clear_slot(daemon, sp_slot);
+                if (find_node_anywhere(daemon, sp_wid, NULL) == NULL) {
+                    tracked_remove(daemon, sp_wid);
+                }
                 record_window_destroyed(daemon, sp_pid);
                 cancel_pending_focus_for_destroy(daemon, sp_pid, sp_wid);
                 if (was_visible) {
@@ -3894,6 +3928,9 @@ static void retry_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
         d->retry_needed = false;
         return;
     }
+    if (ax_pending_eui_restore_count() > 0) {
+        (void)ax_flush_pending_eui_restores();
+    }
     d->retry_sync_attempts++;
     d->in_retry_sync = true;
     d->retry_needed = false;
@@ -4618,6 +4655,7 @@ static bool move_focused_to_desktop(Daemon *daemon, int target_index)
     return new_leaf != NULL;
 }
 
+__attribute__((format(printf, 4, 5)))
 static bool response_append(char *response, size_t response_size,
                             size_t *used, const char *fmt, ...)
 {
@@ -5171,6 +5209,7 @@ static void scratchpad_clear_slot(Daemon *daemon, int slot)
         return;
     }
     ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    uint32_t window_id = sp->window_id;
     if (sp->ax_ref != NULL) {
         CFRelease(sp->ax_ref);
         sp->ax_ref = NULL;
@@ -5180,6 +5219,10 @@ static void scratchpad_clear_slot(Daemon *daemon, int slot)
     sp->visible = false;
     sp->has_frame = false;
     sp->frame = (TreeRect){0.0, 0.0, 0.0, 0.0};
+    if (window_id != 0 &&
+        find_node_anywhere(daemon, window_id, NULL) == NULL) {
+        tracked_remove(daemon, window_id);
+    }
 }
 
 static TreeRect scratchpad_compute_frame(Daemon *daemon, const ScratchpadSlot *sp)
@@ -6543,6 +6586,9 @@ static void socket_accept_callback(CFSocketRef socket_ref, CFSocketCallBackType 
 
     Daemon *daemon = (Daemon *)info;
     int client_fd = *(const int *)data;
+    if (client_fd < 0) {
+        return;
+    }
     set_cloexec(client_fd);
 
     int one = 1;
@@ -6589,6 +6635,9 @@ static void scan_timer_callback(CFRunLoopTimerRef timer, void *info)
     (void)timer;
     Daemon *daemon = (Daemon *)info;
     if (daemon != NULL && daemon->running) {
+        if (ax_pending_eui_restore_count() > 0) {
+            (void)ax_flush_pending_eui_restores();
+        }
         (void)sync_windows(daemon, false);
     }
 }

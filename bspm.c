@@ -27,213 +27,10 @@
 #include "ax.h"
 #include "tree.h"
 #include "workspace.h"
-
-#define DESKTOP_COUNT 9
-#define SCAN_INTERVAL_SECONDS 2.5
-#define COMMAND_MAX 512
-#define RESPONSE_MAX 1024
-#define DEFAULT_TOP_PADDING 38.0
-#define MAX_LIVE_WINDOWS 1024
-#define MAX_TRACKED MAX_LIVE_WINDOWS
-#define MAX_TRACKED_TABLE (MAX_LIVE_WINDOWS + SCRATCHPAD_SLOTS * 2)
-#define MAX_RATIO_SNAPSHOT 64
-#define LAYOUT_EVENT_COOLDOWN_SEC 0.25
-#define SELF_APPLY_GUARD_SEC 0.15
-#define RESIZE_SYNC_DEBOUNCE_SEC 0.090
-#define MOVE_SNAP_DEBOUNCE_SEC 0.140
-#define MOVE_MOUSE_POLL_SEC 0.060
-#define MOVE_SNAP_TOLERANCE_PX 6.0
-#define MOVE_WARN_COOLDOWN_SEC 3.0
-#define CMD_W_GUARD_SEC 0.700
-#define PENDING_FOCUS_DESKTOP_DELAY_SEC 0.080
-#define DESTROY_FOCUS_RECHECK_SEC 0.120
-#define RETRY_SYNC_DELAY_SEC 1.10
-#define WAKE_GRACE_SEC 2.5
-#define FAST_RETRY_SYNC_DELAY_SEC 0.04
-#define RETRY_UNKNOWN_SUBROLE_DELAY_SEC 0.50
-#define MAX_RETRY_SYNC_ATTEMPTS 6
-#define MAX_WINDOW_RULES 64
-#define MIN_SIZE_OVERFLOW_PX 24.0
-#define WARNING_PASSIVE_INTERVAL_SEC 2.0
-#define DESKTOP_SWITCH_COALESCE_SEC 0.040
-#define DESKTOP_SWITCH_COOLDOWN_SEC 0.060
-#define SCRATCHPAD_SLOTS 9
-#define DISPLAY_RECONFIG_DEBOUNCE_SEC 0.250
-#define FFM_POLL_INTERVAL_SEC 0.080
-
-typedef struct {
-    uint32_t window_id;
-    pid_t pid;
-    AXUIElementRef ax_ref;
-    bool visible;
-    bool has_frame;
-    TreeRect frame;
-} ScratchpadSlot;
-
-typedef enum {
-    RULE_STATE_NONE = 0,
-    RULE_STATE_TILED,
-    RULE_STATE_FLOATING,
-    RULE_STATE_IGNORE
-} RuleState;
-
-typedef struct {
-    char target[128];
-    char title_substr[128];
-    RuleState state;
-    int desktop; /* 0..8 or -1 */
-} WindowRule;
-
-typedef struct {
-    Tree tree;
-    uint32_t focused_window_id;
-    uint32_t last_focused_window_id;
-    uint32_t fullscreen_window_id;
-    bool has_preselect;
-    Direction preselect_dir;
-    uint32_t preselect_window_id;
-} Desktop;
-
-typedef struct {
-    pid_t pid;
-    AxObserverHandle *observer;
-} AppObserver;
-
-typedef struct {
-    uint32_t window_id;
-    pid_t pid;
-    bool is_hidden;
-    bool has_saved_frame;
-    TreeRect saved_frame;
-} TrackedWindow;
-
-typedef struct {
-    pid_t pid;
-    int desktop; /* 0..DESKTOP_COUNT-1 */
-    bool floating;
-    bool has_saved_frame;
-    bool used;
-    double stack_weight;
-    TreeRect saved_frame;
-    char app_id[128];
-    char title[256];
-} SavedWindow;
-
-typedef struct {
-    Node *node;
-    double ratio;
-} RatioSnapshotEntry;
-
-typedef struct {
-    RatioSnapshotEntry entries[MAX_RATIO_SNAPSHOT];
-    size_t count;
-} RatioSnapshot;
+#include "bspm_internal.h"
 
 static SavedWindow g_saved_windows[MAX_TRACKED];
 static size_t g_saved_window_count = 0;
-
-typedef struct Daemon {
-    Desktop desktops[DESKTOP_COUNT];
-    int active_desktop;
-    int last_desktop;
-    int applied_desktop;
-    bool switch_pending;
-    CFAbsoluteTime last_apply_time;
-    CFRunLoopTimerRef switch_timer;
-    AxParkConfig park_cfg;
-    TreeRect screen_rect;
-    double screen_max_x;
-    double screen_max_y;
-    bool main_display_is_builtin;
-    double top_padding_default;
-    bool has_top_padding_builtin;
-    double top_padding_builtin;
-    bool has_top_padding_external;
-    double top_padding_external;
-    CFRunLoopTimerRef display_reconfig_timer;
-    bool focus_follows_mouse;
-    CFRunLoopTimerRef ffm_timer;
-    bool ffm_has_last_pos;
-    double ffm_last_x;
-    double ffm_last_y;
-    double config_split_ratio;
-    TreeLayoutMode layout_mode;
-    double master_ratio;
-    CFAbsoluteTime ignore_layout_events_until;
-    CFAbsoluteTime last_warn_time;
-
-    CFAbsoluteTime self_apply_guard_until;
-    CFRunLoopTimerRef resize_sync_timer;
-    AXUIElementRef pending_resize_ax;
-    CFAbsoluteTime last_move_warn_time;
-    CFRunLoopTimerRef move_sync_timer;
-    AXUIElementRef pending_move_ax;
-    CFRunLoopTimerRef rc_timer;
-    bool shutting_down;
-    bool restoring_state;
-    pid_t last_destroy_pid;
-    CFAbsoluteTime last_destroy_time;
-
-    CFRunLoopTimerRef retry_sync_timer;
-    int retry_sync_attempts;
-    bool retry_needed;
-    bool in_retry_sync;
-    bool system_asleep;
-    bool screen_locked;
-    CFAbsoluteTime wake_grace_until;
-
-    CFRunLoopTimerRef pending_focus_desktop_timer;
-    uint32_t pending_focus_window_id;
-    int pending_focus_desktop;
-    pid_t pending_focus_pid;
-    CFAbsoluteTime pending_focus_scheduled_at;
-
-    CFRunLoopTimerRef destroy_focus_timer;
-
-    WindowRule rules[MAX_WINDOW_RULES];
-    size_t rule_count;
-    uint32_t ignored_windows[MAX_LIVE_WINDOWS];
-    size_t ignored_count;
-
-    AppObserver *observers;
-    size_t observer_count;
-    size_t observer_capacity;
-
-    TrackedWindow *tracked;
-    size_t tracked_count;
-    size_t tracked_capacity;
-
-    CFSocketRef server_socket;
-    CFRunLoopSourceRef server_source;
-    CFRunLoopTimerRef scan_timer;
-    CFSocketRef signal_socket;
-    CFRunLoopSourceRef signal_source;
-    bool running;
-    bool syncing;
-    bool is_applying_layout;
-
-    ScratchpadSlot scratchpads[SCRATCHPAD_SLOTS];
-
-    int subscribers[8];
-    char last_status[128];
-} Daemon;
-
-typedef struct {
-    uint32_t window_id;
-    TreeRect rect;
-} SavedFloat;
-
-typedef struct {
-    SavedFloat *items;
-    size_t count;
-    size_t capacity;
-} FloatSnapshot;
-
-typedef struct {
-    uint32_t *items;
-    size_t count;
-    size_t capacity;
-} WindowIdList;
 
 static int g_signal_pipe[2] = {-1, -1};
 static volatile sig_atomic_t g_signal_write_fd = -1;
@@ -245,7 +42,6 @@ static void cancel_move_timer(Daemon *d);
 static void load_default_rules(Daemon *daemon);
 static void schedule_bspmrc_launch(Daemon *d);
 static bool bspmrc_is_executable(void);
-static int scratchpad_find_by_window_id(const Daemon *daemon, uint32_t window_id);
 static int scratchpad_find_by_ax(const Daemon *daemon, AXUIElementRef element);
 static void scratchpad_clear_slot(Daemon *daemon, int slot);
 static bool scratchpad_park_slot(Daemon *daemon, int slot);
@@ -560,7 +356,7 @@ static void update_screen_bounds(Daemon *daemon)
     daemon->screen_max_y = bounds.origin.y + bounds.size.height;
 }
 
-static Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index)
+Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index)
 {
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         Node *node = tree_find_window(&daemon->desktops[i].tree, window_id);
@@ -715,96 +511,6 @@ static void ws_on_screen_unlock(void *ctx)
     }
 }
 
-static void tracked_prune_stale(Daemon *daemon)
-{
-    size_t kept = 0;
-    for (size_t i = 0; i < daemon->tracked_count; i++) {
-        uint32_t window_id = daemon->tracked[i].window_id;
-        if (find_node_anywhere(daemon, window_id, NULL) != NULL ||
-            scratchpad_find_by_window_id(daemon, window_id) >= 0) {
-            if (kept != i) {
-                daemon->tracked[kept] = daemon->tracked[i];
-            }
-            kept++;
-        }
-    }
-    daemon->tracked_count = kept;
-}
-
-static void tracked_set(Daemon *daemon, uint32_t window_id, pid_t pid)
-{
-    for (size_t i = 0; i < daemon->tracked_count; i++) {
-        if (daemon->tracked[i].window_id == window_id) {
-            daemon->tracked[i].pid = pid;
-            return;
-        }
-    }
-    if (daemon->tracked_count == daemon->tracked_capacity) {
-        tracked_prune_stale(daemon);
-        if (daemon->tracked_count == daemon->tracked_capacity) {
-            if (daemon->tracked_capacity >= MAX_TRACKED_TABLE) {
-                fprintf(stderr, "bspm: tracked window table is full\n");
-                return;
-            }
-            size_t new_capacity = daemon->tracked_capacity == 0
-                                      ? 32
-                                      : daemon->tracked_capacity * 2;
-            if (new_capacity > MAX_TRACKED_TABLE) {
-                new_capacity = MAX_TRACKED_TABLE;
-            }
-            TrackedWindow *grown =
-                realloc(daemon->tracked, new_capacity * sizeof(*grown));
-            if (grown == NULL) {
-                fprintf(stderr, "bspm: failed to grow tracked window table\n");
-                return;
-            }
-            daemon->tracked = grown;
-            daemon->tracked_capacity = new_capacity;
-        }
-    }
-    daemon->tracked[daemon->tracked_count].window_id = window_id;
-    daemon->tracked[daemon->tracked_count].pid = pid;
-    daemon->tracked[daemon->tracked_count].is_hidden = false;
-    daemon->tracked[daemon->tracked_count].has_saved_frame = false;
-    memset(&daemon->tracked[daemon->tracked_count].saved_frame, 0,
-           sizeof(daemon->tracked[daemon->tracked_count].saved_frame));
-    daemon->tracked_count++;
-}
-
-static TrackedWindow *tracked_get(Daemon *daemon, uint32_t window_id)
-{
-    for (size_t i = 0; i < daemon->tracked_count; i++) {
-        if (daemon->tracked[i].window_id == window_id) {
-            return &daemon->tracked[i];
-        }
-    }
-    return NULL;
-}
-
-static bool tracked_get_pid(const Daemon *daemon, uint32_t window_id, pid_t *pid)
-{
-    for (size_t i = 0; i < daemon->tracked_count; i++) {
-        if (daemon->tracked[i].window_id == window_id) {
-            if (pid != NULL) {
-                *pid = daemon->tracked[i].pid;
-            }
-            return true;
-        }
-    }
-    return false;
-}
-
-static void tracked_remove(Daemon *daemon, uint32_t window_id)
-{
-    for (size_t i = 0; i < daemon->tracked_count; i++) {
-        if (daemon->tracked[i].window_id == window_id) {
-            daemon->tracked[i] = daemon->tracked[daemon->tracked_count - 1];
-            daemon->tracked_count--;
-            return;
-        }
-    }
-}
-
 static bool ascii_case_equal(const char *a, const char *b)
 {
     if (a == NULL || b == NULL) {
@@ -929,48 +635,6 @@ static bool node_matches_rule(Daemon *daemon, Node *node, const WindowRule *rule
     title[0] = '\0';
     (void)ax_get_window_title((AXUIElementRef)node->ax_ref, title, sizeof(title));
     return window_rule_matches(rule, &info, title);
-}
-
-static bool live_ids_contains(const uint32_t *ids, size_t count, uint32_t window_id);
-
-static bool ignored_cache_contains(const Daemon *daemon, uint32_t window_id)
-{
-    for (size_t i = 0; i < daemon->ignored_count; i++) {
-        if (daemon->ignored_windows[i] == window_id) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool ignored_cache_add(Daemon *daemon, uint32_t window_id)
-{
-    if (ignored_cache_contains(daemon, window_id)) {
-        return true;
-    }
-    if (daemon->ignored_count >= MAX_LIVE_WINDOWS) {
-        fprintf(stderr, "bspm: ignored window cache is full\n");
-        return false;
-    }
-    daemon->ignored_windows[daemon->ignored_count++] = window_id;
-    return true;
-}
-
-static void ignored_cache_clear(Daemon *daemon)
-{
-    daemon->ignored_count = 0;
-}
-
-static void ignored_cache_prune(Daemon *daemon, const uint32_t *live_ids,
-                                size_t live_count)
-{
-    size_t kept = 0;
-    for (size_t i = 0; i < daemon->ignored_count; i++) {
-        if (live_ids_contains(live_ids, live_count, daemon->ignored_windows[i])) {
-            daemon->ignored_windows[kept++] = daemon->ignored_windows[i];
-        }
-    }
-    daemon->ignored_count = kept;
 }
 
 static void unobserve_window(Daemon *daemon, Node *node)
@@ -3016,9 +2680,6 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
                                    ? daemon->scratchpads[sp_slot].pid
                                    : destroyed_pid;
                 scratchpad_clear_slot(daemon, sp_slot);
-                if (find_node_anywhere(daemon, sp_wid, NULL) == NULL) {
-                    tracked_remove(daemon, sp_wid);
-                }
                 record_window_destroyed(daemon, sp_pid);
                 cancel_pending_focus_for_destroy(daemon, sp_pid, sp_wid);
                 if (was_visible) {
@@ -5176,7 +4837,7 @@ static bool parse_scratchpad_slot(const char *arg, int *out_slot)
     return true;
 }
 
-static int scratchpad_find_by_window_id(const Daemon *daemon, uint32_t window_id)
+int scratchpad_find_by_window_id(const Daemon *daemon, uint32_t window_id)
 {
     if (daemon == NULL || window_id == 0) {
         return -1;
@@ -5429,6 +5090,7 @@ static bool scratchpad_mark_focused(Daemon *daemon, int slot)
     FloatSnapshot snapshot;
     snapshot_init(&snapshot);
     capture_floating(&desktop->tree, &snapshot);
+    /* Do not reorder: node leaves tree before slot owns window; tracked_set later. */
     (void)tree_remove(&desktop->tree, focused);
     restore_floating(&desktop->tree, &snapshot);
     snapshot_free(&snapshot);
@@ -7221,10 +6883,7 @@ static void cleanup_daemon(Daemon *daemon)
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         unobserve_all_walk(daemon, daemon->desktops[i].tree.root);
     }
-    free(daemon->tracked);
-    daemon->tracked = NULL;
-    daemon->tracked_count = 0;
-    daemon->tracked_capacity = 0;
+    tracked_cleanup(daemon);
 
     for (size_t i = 0; i < daemon->observer_count; i++) {
         ax_observer_destroy(daemon->observers[i].observer);

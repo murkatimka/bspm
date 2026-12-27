@@ -16,6 +16,7 @@
 #define AX_BATCH_EUI_MAX 16
 #define AX_PENDING_EUI_MAX 16
 #define AX_PENDING_EUI_MAX_RETRIES 5
+#define AX_PENDING_EUI_MAX_AGE_SEC 30.0
 #define AX_BATCH_RESTORE_BUDGET_SEC 0.30
 #define AX_FLUSH_RESTORE_BUDGET_SEC 0.30
 #define AX_PARK_DISPLAY_MAX 16
@@ -176,6 +177,7 @@ static AxEuiCache g_eui_cache[64];
 typedef struct {
     pid_t pid;
     unsigned retries;
+    CFAbsoluteTime enqueued_at;
 } AxPendingEui;
 
 static AxPendingEui g_pending_eui[AX_PENDING_EUI_MAX];
@@ -212,6 +214,7 @@ static bool ax_pending_eui_enqueue(pid_t pid)
     }
     g_pending_eui[slot].pid = pid;
     g_pending_eui[slot].retries = 0;
+    g_pending_eui[slot].enqueued_at = CFAbsoluteTimeGetCurrent();
     return true;
 }
 
@@ -224,6 +227,7 @@ static void ax_pending_eui_remove(pid_t pid)
         if (g_pending_eui[i].pid == pid) {
             g_pending_eui[i].pid = 0;
             g_pending_eui[i].retries = 0;
+            g_pending_eui[i].enqueued_at = 0.0;
         }
     }
 }
@@ -598,8 +602,8 @@ size_t ax_flush_pending_eui_restores(void)
             continue;
         }
         if (ax_pid_is_throttled(pid)) {
-            entry->retries++;
-            if (entry->retries >= AX_PENDING_EUI_MAX_RETRIES) {
+            if (CFAbsoluteTimeGetCurrent() - entry->enqueued_at >=
+                AX_PENDING_EUI_MAX_AGE_SEC) {
                 ax_pending_eui_remove(pid);
                 ax_eui_cache_invalidate(pid);
             }

@@ -1,0 +1,236 @@
+#ifndef BSPM_INTERNAL_H
+#define BSPM_INTERNAL_H
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ApplicationServices/ApplicationServices.h>
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#include "ax.h"
+#include "tree.h"
+
+#define DESKTOP_COUNT 9
+#define SCAN_INTERVAL_SECONDS 2.5
+#define COMMAND_MAX 512
+#define RESPONSE_MAX 1024
+#define DEFAULT_TOP_PADDING 38.0
+#define MAX_LIVE_WINDOWS 1024
+#define MAX_TRACKED MAX_LIVE_WINDOWS
+#define MAX_TRACKED_TABLE (MAX_LIVE_WINDOWS + SCRATCHPAD_SLOTS * 2)
+#define MAX_RATIO_SNAPSHOT 64
+#define LAYOUT_EVENT_COOLDOWN_SEC 0.25
+#define SELF_APPLY_GUARD_SEC 0.15
+#define RESIZE_SYNC_DEBOUNCE_SEC 0.090
+#define MOVE_SNAP_DEBOUNCE_SEC 0.140
+#define MOVE_MOUSE_POLL_SEC 0.060
+#define MOVE_SNAP_TOLERANCE_PX 6.0
+#define MOVE_WARN_COOLDOWN_SEC 3.0
+#define CMD_W_GUARD_SEC 0.700
+#define PENDING_FOCUS_DESKTOP_DELAY_SEC 0.080
+#define DESTROY_FOCUS_RECHECK_SEC 0.120
+#define RETRY_SYNC_DELAY_SEC 1.10
+#define WAKE_GRACE_SEC 2.5
+#define FAST_RETRY_SYNC_DELAY_SEC 0.04
+#define RETRY_UNKNOWN_SUBROLE_DELAY_SEC 0.50
+#define MAX_RETRY_SYNC_ATTEMPTS 6
+#define MAX_WINDOW_RULES 64
+#define MIN_SIZE_OVERFLOW_PX 24.0
+#define WARNING_PASSIVE_INTERVAL_SEC 2.0
+#define DESKTOP_SWITCH_COALESCE_SEC 0.040
+#define DESKTOP_SWITCH_COOLDOWN_SEC 0.060
+#define SCRATCHPAD_SLOTS 9
+#define DISPLAY_RECONFIG_DEBOUNCE_SEC 0.250
+#define FFM_POLL_INTERVAL_SEC 0.080
+
+typedef struct {
+    uint32_t window_id;
+    pid_t pid;
+    AXUIElementRef ax_ref;
+    bool visible;
+    bool has_frame;
+    TreeRect frame;
+} ScratchpadSlot;
+
+typedef enum {
+    RULE_STATE_NONE = 0,
+    RULE_STATE_TILED,
+    RULE_STATE_FLOATING,
+    RULE_STATE_IGNORE
+} RuleState;
+
+typedef struct {
+    char target[128];
+    char title_substr[128];
+    RuleState state;
+    int desktop; /* 0..8 or -1 */
+} WindowRule;
+
+typedef struct {
+    Tree tree;
+    uint32_t focused_window_id;
+    uint32_t last_focused_window_id;
+    uint32_t fullscreen_window_id;
+    bool has_preselect;
+    Direction preselect_dir;
+    uint32_t preselect_window_id;
+} Desktop;
+
+typedef struct {
+    pid_t pid;
+    AxObserverHandle *observer;
+} AppObserver;
+
+typedef struct {
+    uint32_t window_id;
+    pid_t pid;
+    bool is_hidden;
+    bool has_saved_frame;
+    TreeRect saved_frame;
+} TrackedWindow;
+
+typedef struct {
+    pid_t pid;
+    int desktop; /* 0..DESKTOP_COUNT-1 */
+    bool floating;
+    bool has_saved_frame;
+    bool used;
+    double stack_weight;
+    TreeRect saved_frame;
+    char app_id[128];
+    char title[256];
+} SavedWindow;
+
+typedef struct {
+    Node *node;
+    double ratio;
+} RatioSnapshotEntry;
+
+typedef struct {
+    RatioSnapshotEntry entries[MAX_RATIO_SNAPSHOT];
+    size_t count;
+} RatioSnapshot;
+
+typedef struct Daemon {
+    Desktop desktops[DESKTOP_COUNT];
+    int active_desktop;
+    int last_desktop;
+    int applied_desktop;
+    bool switch_pending;
+    CFAbsoluteTime last_apply_time;
+    CFRunLoopTimerRef switch_timer;
+    AxParkConfig park_cfg;
+    TreeRect screen_rect;
+    double screen_max_x;
+    double screen_max_y;
+    bool main_display_is_builtin;
+    double top_padding_default;
+    bool has_top_padding_builtin;
+    double top_padding_builtin;
+    bool has_top_padding_external;
+    double top_padding_external;
+    CFRunLoopTimerRef display_reconfig_timer;
+    bool focus_follows_mouse;
+    CFRunLoopTimerRef ffm_timer;
+    bool ffm_has_last_pos;
+    double ffm_last_x;
+    double ffm_last_y;
+    double config_split_ratio;
+    TreeLayoutMode layout_mode;
+    double master_ratio;
+    CFAbsoluteTime ignore_layout_events_until;
+    CFAbsoluteTime last_warn_time;
+
+    CFAbsoluteTime self_apply_guard_until;
+    CFRunLoopTimerRef resize_sync_timer;
+    AXUIElementRef pending_resize_ax;
+    CFAbsoluteTime last_move_warn_time;
+    CFRunLoopTimerRef move_sync_timer;
+    AXUIElementRef pending_move_ax;
+    CFRunLoopTimerRef rc_timer;
+    bool shutting_down;
+    bool restoring_state;
+    pid_t last_destroy_pid;
+    CFAbsoluteTime last_destroy_time;
+
+    CFRunLoopTimerRef retry_sync_timer;
+    int retry_sync_attempts;
+    bool retry_needed;
+    bool in_retry_sync;
+    bool system_asleep;
+    bool screen_locked;
+    CFAbsoluteTime wake_grace_until;
+
+    CFRunLoopTimerRef pending_focus_desktop_timer;
+    uint32_t pending_focus_window_id;
+    int pending_focus_desktop;
+    pid_t pending_focus_pid;
+    CFAbsoluteTime pending_focus_scheduled_at;
+
+    CFRunLoopTimerRef destroy_focus_timer;
+
+    WindowRule rules[MAX_WINDOW_RULES];
+    size_t rule_count;
+    uint32_t ignored_windows[MAX_LIVE_WINDOWS];
+    size_t ignored_count;
+
+    AppObserver *observers;
+    size_t observer_count;
+    size_t observer_capacity;
+
+    TrackedWindow *tracked;
+    size_t tracked_count;
+    size_t tracked_capacity;
+
+    CFSocketRef server_socket;
+    CFRunLoopSourceRef server_source;
+    CFRunLoopTimerRef scan_timer;
+    CFSocketRef signal_socket;
+    CFRunLoopSourceRef signal_source;
+    bool running;
+    bool syncing;
+    bool is_applying_layout;
+
+    ScratchpadSlot scratchpads[SCRATCHPAD_SLOTS];
+
+    int subscribers[8];
+    char last_status[128];
+} Daemon;
+
+typedef struct {
+    uint32_t window_id;
+    TreeRect rect;
+} SavedFloat;
+
+typedef struct {
+    SavedFloat *items;
+    size_t count;
+    size_t capacity;
+} FloatSnapshot;
+
+typedef struct {
+    uint32_t *items;
+    size_t count;
+    size_t capacity;
+} WindowIdList;
+
+/* Transitional: defined in bspm.c, needed by tracked.c. */
+Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index);
+int scratchpad_find_by_window_id(const Daemon *daemon, uint32_t window_id);
+
+/* tracked.c */
+void tracked_set(Daemon *daemon, uint32_t window_id, pid_t pid);
+TrackedWindow *tracked_get(Daemon *daemon, uint32_t window_id);
+bool tracked_get_pid(const Daemon *daemon, uint32_t window_id, pid_t *pid);
+void tracked_remove(Daemon *daemon, uint32_t window_id);
+void tracked_prune_stale(Daemon *daemon);
+void tracked_cleanup(Daemon *daemon);
+bool ignored_cache_contains(const Daemon *daemon, uint32_t window_id);
+bool ignored_cache_add(Daemon *daemon, uint32_t window_id);
+void ignored_cache_clear(Daemon *daemon);
+void ignored_cache_prune(Daemon *daemon, const uint32_t *live_ids, size_t live_count);
+
+#endif /* BSPM_INTERNAL_H */

@@ -226,11 +226,11 @@ typedef struct {
     size_t capacity;
 } WindowIdList;
 
-/* Transitional: defined in bspm.c, needed by other modules. */
+/* layout.c */
 Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index);
-void id_list_push(WindowIdList *list, uint32_t window_id);
 void collect_leaf_ids_walk(const Node *node, WindowIdList *list);
 void apply_effective_top_padding(Daemon *daemon);
+void update_screen_bounds(Daemon *daemon);
 void snapshot_init(FloatSnapshot *snapshot);
 void snapshot_free(FloatSnapshot *snapshot);
 void capture_floating(const Tree *tree, FloatSnapshot *snapshot);
@@ -241,21 +241,32 @@ Node *desktop_focused_node(Desktop *desktop);
 Node *insert_window(Daemon *daemon, Desktop *desktop, Node *target,
                     uint32_t window_id, AXUIElementRef element,
                     bool floating, const TreeRect *floating_rect);
+void remove_window_node(Daemon *daemon, int desktop_index, Node *node);
 void focus_window(Daemon *daemon, AXUIElementRef element);
 void update_active_desktop(Daemon *daemon);
+void release_node_refs(Node *node);
 
 size_t count_tiling_leaves(const Node *node);
 bool ascii_case_equal(const char *a, const char *b);
 bool apply_desktop_frames(Daemon *daemon, int desktop_index, bool active);
 double effective_top_padding(const Daemon *daemon);
 bool active_desktop_has_min_size_overflow(Daemon *d);
+Node *find_node_by_ax_element(Daemon *daemon, AXUIElementRef element,
+                              int *desktop_index);
+bool node_is_visible_window(Daemon *daemon, Node *node);
+bool active_desktop_has_visible_window(Daemon *daemon);
+pid_t node_pid(Daemon *daemon, Node *node);
+void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
+                               pid_t event_pid, bool is_app_activation);
 bool sync_windows(Daemon *daemon, bool initial);
 bool resolve_target_node(Daemon *daemon, Desktop *desktop, Node *current,
                          const char *arg, Node **target);
 void reconfigure_displays(Daemon *daemon);
+void cancel_switch_timer(Daemon *daemon);
 void flush_pending_desktop_switch(Daemon *daemon);
 void switch_desktop(Daemon *daemon, int target);
 bool repark_hidden_windows(Daemon *daemon);
+bool repark_inactive_desktop_walk(Daemon *daemon, Node *node);
 bool resize_focused_node(Daemon *daemon, Desktop *desktop, Node *leaf,
                          const char *edge, double dx, double dy,
                          Node **out_ancestor, double *out_prev_ratio);
@@ -264,6 +275,10 @@ double master_stack_usable_width(const Tree *tree);
 Node *select_vertical_resize_target(Daemon *daemon, Desktop *desktop);
 void capture_ratio_snapshot(Node *root, RatioSnapshot *snapshot);
 void restore_ratio_snapshot(const RatioSnapshot *snapshot);
+void cancel_resize_timer(Daemon *d);
+void cancel_move_timer(Daemon *d);
+void handle_window_moved(Daemon *daemon, AXUIElementRef element);
+void handle_window_resized(Daemon *daemon, AXUIElementRef element);
 bool move_focused_to_desktop(Daemon *daemon, int target_index);
 void mark_node_floating(Daemon *daemon, Node *node);
 void mark_node_tiled(Daemon *daemon, Node *node);
@@ -275,20 +290,8 @@ bool apply_rule_to_existing_windows(Daemon *daemon, const WindowRule *rule);
 bool reapply_rules_to_existing_windows(Daemon *daemon);
 bool bspmrc_is_executable(void);
 void schedule_bspmrc_launch(Daemon *d);
+void restore_hidden_windows(Daemon *daemon);
 void load_default_rules(Daemon *daemon);
-void cancel_resize_timer(Daemon *d);
-void cancel_move_timer(Daemon *d);
-void remove_window_node(Daemon *daemon, int desktop_index, Node *node);
-Node *find_node_by_ax_element(Daemon *daemon, AXUIElementRef element,
-                              int *desktop_index);
-bool node_is_visible_window(Daemon *daemon, Node *node);
-bool active_desktop_has_visible_window(Daemon *daemon);
-pid_t node_pid(Daemon *daemon, Node *node);
-void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
-                               pid_t event_pid, bool is_app_activation);
-void handle_window_moved(Daemon *daemon, AXUIElementRef element);
-void handle_window_resized(Daemon *daemon, AXUIElementRef element);
-bool repark_inactive_desktop_walk(Daemon *daemon, Node *node);
 
 /* events.c */
 void cleanup_signals(Daemon *daemon);

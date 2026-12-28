@@ -373,6 +373,24 @@ bool workspace_get_main_screen_insets(double *out_top, double *out_left,
     }
 }
 
+bool workspace_activate_pid(pid_t pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSRunningApplication *app =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (app == nil || app.terminated) {
+            return false;
+        }
+        if (app.active) {
+            return true;
+        }
+        return [app activateWithOptions:0];
+    }
+}
+
 void workspace_observer_start(const WorkspaceCallbacks *callbacks, void *ctx)
 {
     ensure_app_prohibited();

@@ -1,5 +1,8 @@
 #include "ax.h"
 #include "skylight.h"
+#include "workspace.h"
+#include <stdint.h>
+#include <unistd.h>
 
 #include <errno.h>
 #include <libproc.h>
@@ -1283,6 +1286,85 @@ static void collect_windows_for_pid(pid_t pid, CgWindow *candidates, size_t cand
     CFRelease(app);
 }
 
+static int cmp_uint32(const void *a, const void *b)
+{
+    uint32_t va = *(const uint32_t *)a;
+    uint32_t vb = *(const uint32_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+bool ax_collect_manageable_window_ids(uint32_t *out_ids, size_t capacity,
+                                      size_t *out_count)
+{
+    if (out_ids == NULL || out_count == NULL || capacity == 0) {
+        return false;
+    }
+    *out_count = 0;
+    CFArrayRef cg_list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (cg_list == NULL) {
+        return false;
+    }
+    pid_t self_pid = getpid();
+    CFIndex count = CFArrayGetCount(cg_list);
+    size_t n = 0;
+    bool overflow = false;
+    for (CFIndex i = 0; i < count; i++) {
+        CFDictionaryRef info =
+            (CFDictionaryRef)CFArrayGetValueAtIndex(cg_list, i);
+        if (info == NULL || CFGetTypeID(info) != CFDictionaryGetTypeID()) {
+            continue;
+        }
+        CFNumberRef layer_ref = CFDictionaryGetValue(info, kCGWindowLayer);
+        int layer = -1;
+        if (layer_ref == NULL ||
+            !CFNumberGetValue(layer_ref, kCFNumberIntType, &layer) ||
+            layer != 0) {
+            continue;
+        }
+        CFNumberRef pid_ref = CFDictionaryGetValue(info, kCGWindowOwnerPID);
+        int owner_pid = 0;
+        if (pid_ref == NULL ||
+            !CFNumberGetValue(pid_ref, kCFNumberIntType, &owner_pid) ||
+            owner_pid <= 0 || (pid_t)owner_pid == self_pid) {
+            continue;
+        }
+        CFDictionaryRef bounds_ref =
+            CFDictionaryGetValue(info, kCGWindowBounds);
+        CGRect bounds = CGRectZero;
+        if (bounds_ref == NULL ||
+            CFGetTypeID(bounds_ref) != CFDictionaryGetTypeID() ||
+            !CGRectMakeWithDictionaryRepresentation(bounds_ref, &bounds)) {
+            continue;
+        }
+        if (bounds.size.width < 350.0 || bounds.size.height < 250.0) {
+            continue;
+        }
+        CFNumberRef wid_ref = CFDictionaryGetValue(info, kCGWindowNumber);
+        int64_t wid64 = 0;
+        if (wid_ref == NULL ||
+            !CFNumberGetValue(wid_ref, kCFNumberSInt64Type, &wid64) ||
+            wid64 <= 0 || wid64 > UINT32_MAX) {
+            continue;
+        }
+        if (n >= capacity) {
+            overflow = true;
+            break;
+        }
+        out_ids[n++] = (uint32_t)wid64;
+    }
+    CFRelease(cg_list);
+    if (overflow) {
+        return false;
+    }
+    if (n > 1) {
+        qsort(out_ids, n, sizeof(out_ids[0]), cmp_uint32);
+    }
+    *out_count = n;
+    return true;
+}
+
 bool ax_list_windows(AxWindowList *list)
 {
     if (list == NULL) {
@@ -1886,25 +1968,26 @@ bool ax_focus(AXUIElementRef window)
     }
     ax_set_messaging_timeout(window);
 
-    AXUIElementRef app = ax_create_application(pid);
-    if (app == NULL) {
+    bool ok = true;
+    AXError main_err = ax_set_attribute_pid(window, kAXMainAttribute,
+                                            kCFBooleanTrue, pid);
+    if (main_err == kAXErrorCannotComplete) {
         return false;
     }
-
-    bool ok = true;
-    if (ax_set_attribute_pid(app, kAXFrontmostAttribute, kCFBooleanTrue,
-                             pid) != kAXErrorSuccess) {
+    if (main_err != kAXErrorSuccess) {
         ok = false;
     }
-    if (ax_set_attribute_pid(window, kAXMainAttribute, kCFBooleanTrue,
-                             pid) != kAXErrorSuccess) {
+    if (!workspace_activate_pid(pid)) {
         ok = false;
     }
-    if (AXUIElementPerformAction(window, kAXRaiseAction) != kAXErrorSuccess) {
+    AXError raise_err = AXUIElementPerformAction(window, kAXRaiseAction);
+    if (raise_err == kAXErrorCannotComplete) {
+        ax_pid_record_error(pid, raise_err);
+        return false;
+    }
+    if (raise_err != kAXErrorSuccess) {
         ok = false;
     }
-
-    CFRelease(app);
     return ok;
 }
 

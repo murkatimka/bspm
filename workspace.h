@@ -18,6 +18,7 @@ typedef struct {
 } WorkspaceCallbacks;
 
 void workspace_observer_start(const WorkspaceCallbacks *callbacks, void *ctx);
+bool workspace_activate_pid(pid_t pid);
 void workspace_observer_stop(void);
 bool workspace_get_main_screen_insets(double *out_top, double *out_left,
                                       double *out_bottom, double *out_right);

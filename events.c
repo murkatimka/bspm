@@ -984,16 +984,48 @@ static void retry_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
     }
 }
 
+static uint32_t g_last_scan_ids[MAX_LIVE_WINDOWS];
+static size_t g_last_scan_count = 0;
+static bool g_have_last_scan = false;
+
 static void scan_timer_callback(CFRunLoopTimerRef timer, void *info)
 {
     (void)timer;
     Daemon *daemon = (Daemon *)info;
-    if (daemon != NULL && daemon->running) {
-        if (ax_pending_eui_restore_count() > 0) {
-            (void)ax_flush_pending_eui_restores();
+    if (daemon == NULL || !daemon->running) {
+        return;
+    }
+    if (ax_pending_eui_restore_count() > 0) {
+        (void)ax_flush_pending_eui_restores();
+    }
+    if (daemon->restoring_state || daemon->retry_needed ||
+        daemon->syncing || daemon->is_applying_layout) {
+        g_have_last_scan = false;
+        (void)sync_windows(daemon, false);
+        return;
+    }
+    uint32_t cur_ids[MAX_LIVE_WINDOWS];
+    size_t cur_count = 0;
+    if (ax_collect_manageable_window_ids(cur_ids, MAX_LIVE_WINDOWS,
+                                         &cur_count)) {
+        if (g_have_last_scan && cur_count == g_last_scan_count &&
+            (cur_count == 0 ||
+             memcmp(cur_ids, g_last_scan_ids,
+                    cur_count * sizeof(cur_ids[0])) == 0)) {
+            return;
         }
         (void)sync_windows(daemon, false);
+        if (!daemon->retry_needed && !daemon->restoring_state) {
+            memcpy(g_last_scan_ids, cur_ids, cur_count * sizeof(cur_ids[0]));
+            g_last_scan_count = cur_count;
+            g_have_last_scan = true;
+        } else {
+            g_have_last_scan = false;
+        }
+        return;
     }
+    g_have_last_scan = false;
+    (void)sync_windows(daemon, false);
 }
 
 bool setup_scan_timer(Daemon *daemon)

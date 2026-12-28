@@ -33,7 +33,7 @@ $(BSPM_OBJS): %.o: %.c $(BSPM_HDRS)
 workspace.o: workspace.m workspace.h
 	$(CC) $(OBJCFLAGS) -c workspace.m -o $@
 
-ax.o: ax.c ax.h skylight.h
+ax.o: ax.c ax.h skylight.h workspace.h
 	$(CC) $(CFLAGS) -c ax.c -o $@
 
 skylight.o: skylight.c skylight.h

@@ -8,6 +8,7 @@ typedef struct {
     void (*on_app_activate)(pid_t pid, void *ctx);
     void (*on_app_hide)(pid_t pid, void *ctx);
     void (*on_app_unhide)(pid_t pid, void *ctx);
+    void (*on_app_terminate)(pid_t pid, void *ctx);
     void (*on_sleep)(void *ctx);
     void (*on_wake)(void *ctx);
     void (*on_screen_lock)(void *ctx);

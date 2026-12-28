@@ -388,18 +388,12 @@ void state_save(Daemon *d)
             if (tracked == NULL || node == NULL) {
                 continue;
             }
-            char title[256];
-            title[0] = '\0';
-            if (node->ax_ref != NULL) {
-                (void)ax_get_window_title((AXUIElementRef)node->ax_ref,
-                                          title, sizeof(title));
-            }
+            const char *title = tracked->has_cached_title ? tracked->title : "";
             char clean_title[256];
             sanitize_title(title, clean_title, sizeof(clean_title));
             double weight =
                 node->stack_weight > 0.0 ? node->stack_weight : 1.0;
-            char app_id[128];
-            resolve_app_id(tracked->pid, app_id, sizeof(app_id));
+            const char *app_id = tracked->has_cached_app_id ? tracked->app_id : "";
             char app_id_enc[384];
             encode_state_token(app_id, app_id_enc, sizeof(app_id_enc));
             if (fprintf(fp,

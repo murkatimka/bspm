@@ -142,6 +142,7 @@ int main(void)
         .on_app_activate = ws_on_app_activate,
         .on_app_hide = ws_on_app_hide,
         .on_app_unhide = ws_on_app_unhide,
+        .on_app_terminate = ws_on_app_terminate,
         .on_sleep = ws_on_sleep,
         .on_wake = ws_on_wake,
         .on_screen_lock = ws_on_screen_lock,

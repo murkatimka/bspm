@@ -73,6 +73,10 @@ static WorkspaceObserver *g_observer = nil;
                      name:NSWorkspaceDidUnhideApplicationNotification
                    object:nil];
     [wsCenter addObserver:self
+                 selector:@selector(handleDidTerminate:)
+                     name:NSWorkspaceDidTerminateApplicationNotification
+                   object:nil];
+    [wsCenter addObserver:self
                  selector:@selector(handleWillSleep:)
                      name:NSWorkspaceWillSleepNotification
                    object:nil];
@@ -191,6 +195,27 @@ static WorkspaceObserver *g_observer = nil;
         }
         if (self->_callbacks.on_app_unhide != NULL) {
             self->_callbacks.on_app_unhide(pid, self->_ctx);
+        }
+    }];
+}
+
+- (void)handleDidTerminate:(NSNotification *)note
+{
+    NSRunningApplication *app =
+        note.userInfo[NSWorkspaceApplicationKey];
+    if (![app isKindOfClass:[NSRunningApplication class]]) {
+        return;
+    }
+    pid_t pid = app.processIdentifier;
+    if (pid <= 0) {
+        return;
+    }
+    [self dispatchOnMain:^{
+        if (g_observer != self) {
+            return;
+        }
+        if (self->_callbacks.on_app_terminate != NULL) {
+            self->_callbacks.on_app_terminate(pid, self->_ctx);
         }
     }];
 }

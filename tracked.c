@@ -24,7 +24,13 @@ void tracked_set(Daemon *daemon, uint32_t window_id, pid_t pid)
 {
     for (size_t i = 0; i < daemon->tracked_count; i++) {
         if (daemon->tracked[i].window_id == window_id) {
-            daemon->tracked[i].pid = pid;
+            if (daemon->tracked[i].pid != pid) {
+                daemon->tracked[i].pid = pid;
+                daemon->tracked[i].has_cached_app_id = false;
+                daemon->tracked[i].has_cached_title = false;
+                daemon->tracked[i].app_id[0] = '\0';
+                daemon->tracked[i].title[0] = '\0';
+            }
             return;
         }
     }
@@ -51,13 +57,31 @@ void tracked_set(Daemon *daemon, uint32_t window_id, pid_t pid)
             daemon->tracked_capacity = new_capacity;
         }
     }
+    memset(&daemon->tracked[daemon->tracked_count], 0,
+           sizeof(daemon->tracked[daemon->tracked_count]));
     daemon->tracked[daemon->tracked_count].window_id = window_id;
     daemon->tracked[daemon->tracked_count].pid = pid;
-    daemon->tracked[daemon->tracked_count].is_hidden = false;
-    daemon->tracked[daemon->tracked_count].has_saved_frame = false;
-    memset(&daemon->tracked[daemon->tracked_count].saved_frame, 0,
-           sizeof(daemon->tracked[daemon->tracked_count].saved_frame));
     daemon->tracked_count++;
+}
+
+bool tracked_copy_app_id_for_pid(const Daemon *daemon, pid_t pid, char *out, size_t cap)
+{
+    if (daemon == NULL || pid <= 0 || out == NULL || cap == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < daemon->tracked_count; i++) {
+        const TrackedWindow *tw = &daemon->tracked[i];
+        if (tw->pid == pid && tw->has_cached_app_id && tw->app_id[0] != '\0') {
+            size_t len = strlen(tw->app_id);
+            if (len >= cap) {
+                len = cap - 1;
+            }
+            memcpy(out, tw->app_id, len);
+            out[len] = '\0';
+            return true;
+        }
+    }
+    return false;
 }
 
 TrackedWindow *tracked_get(Daemon *daemon, uint32_t window_id)

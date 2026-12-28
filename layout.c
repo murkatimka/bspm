@@ -1497,22 +1497,41 @@ bool sync_windows(Daemon *daemon, bool initial)
             bool saved_has_frame = false;
             double saved_weight = 1.0;
             TreeRect saved_frame = {0.0, 0.0, 0.0, 0.0};
+            char cached_app_id[128] = {0};
+            char cached_title[256] = {0};
+            bool have_cached_app_id = false;
+            bool have_cached_title = false;
             if (daemon->restoring_state) {
                 SavedWindow *saved = NULL;
                 if (restore_order != NULL) {
+                    if (restore_order[order_idx].eligible) {
+                        size_t aid_len = strlen(restore_order[order_idx].app_id);
+                        if (aid_len >= sizeof(cached_app_id)) {
+                            aid_len = sizeof(cached_app_id) - 1;
+                        }
+                        memcpy(cached_app_id, restore_order[order_idx].app_id, aid_len);
+                        cached_app_id[aid_len] = '\0';
+                        size_t ttl_len = strlen(restore_order[order_idx].title);
+                        if (ttl_len >= sizeof(cached_title)) {
+                            ttl_len = sizeof(cached_title) - 1;
+                        }
+                        memcpy(cached_title, restore_order[order_idx].title, ttl_len);
+                        cached_title[ttl_len] = '\0';
+                        have_cached_app_id = true;
+                        have_cached_title = true;
+                    }
                     if (restore_order[order_idx].has_saved) {
                         saved = state_saved_window_at(restore_order[order_idx].saved_index);
                     }
                 } else {
-                    char window_title[256];
-                    window_title[0] = '\0';
                     (void)ax_get_window_title(list.windows[i].element,
-                                              window_title, sizeof(window_title));
-                    char window_app_id[128];
-                    resolve_app_id(list.windows[i].pid, window_app_id,
-                                   sizeof(window_app_id));
+                                              cached_title, sizeof(cached_title));
+                    resolve_app_id(list.windows[i].pid, cached_app_id,
+                                   sizeof(cached_app_id));
+                    have_cached_app_id = true;
+                    have_cached_title = true;
                     saved = find_saved_window(list.windows[i].pid,
-                                              window_app_id, window_title);
+                                              cached_app_id, cached_title);
                 }
                 if (saved != NULL) {
                     saved->used = true;
@@ -1579,6 +1598,34 @@ bool sync_windows(Daemon *daemon, bool initial)
                            list.windows[i].element);
             TrackedWindow *tracked = tracked_get(daemon, window_id);
             if (tracked != NULL) {
+                if (!have_cached_app_id) {
+                    if (!tracked_copy_app_id_for_pid(daemon, list.windows[i].pid,
+                                                     cached_app_id,
+                                                     sizeof(cached_app_id))) {
+                        resolve_app_id(list.windows[i].pid, cached_app_id,
+                                       sizeof(cached_app_id));
+                    }
+                }
+                if (!have_cached_title) {
+                    (void)ax_get_window_title(list.windows[i].element,
+                                              cached_title, sizeof(cached_title));
+                }
+                if (cached_app_id[0] != '\0') {
+                    size_t aid_len = strlen(cached_app_id);
+                    if (aid_len >= sizeof(tracked->app_id)) {
+                        aid_len = sizeof(tracked->app_id) - 1;
+                    }
+                    memcpy(tracked->app_id, cached_app_id, aid_len);
+                    tracked->app_id[aid_len] = '\0';
+                    tracked->has_cached_app_id = true;
+                }
+                size_t ttl_len = strlen(cached_title);
+                if (ttl_len >= sizeof(tracked->title)) {
+                    ttl_len = sizeof(tracked->title) - 1;
+                }
+                memcpy(tracked->title, cached_title, ttl_len);
+                tracked->title[ttl_len] = '\0';
+                tracked->has_cached_title = true;
                 if (have_saved) {
                     leaf->stack_weight = saved_weight;
                     if (saved_has_frame) {
@@ -1642,8 +1689,9 @@ bool sync_windows(Daemon *daemon, bool initial)
     }
     if (need_retry) {
         request_retry_sync(daemon, retry_delay);
-    } else if (!daemon->in_retry_sync && !daemon->retry_needed &&
+    } else if (!daemon->in_retry_sync &&
                daemon->retry_sync_timer == NULL) {
+        daemon->retry_needed = false;
         daemon->retry_sync_attempts = 0;
     }
     return true;

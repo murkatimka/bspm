@@ -247,6 +247,10 @@ int main(int argc, char **argv)
     }
 
     char buffer[1024];
+    char prefix[5];
+    size_t prefix_len = 0;
+    bool is_error = false;
+    bool prefix_checked = false;
     for (;;) {
         ssize_t received = read(fd, buffer, sizeof(buffer));
         if (received < 0) {
@@ -260,6 +264,20 @@ int main(int argc, char **argv)
         if (received == 0) {
             break;
         }
+        if (!prefix_checked) {
+            size_t take = (size_t)received;
+            size_t need = 4 - prefix_len;
+            if (take > need) {
+                take = need;
+            }
+            memcpy(prefix + prefix_len, buffer, take);
+            prefix_len += take;
+            if (prefix_len == 4) {
+                prefix[4] = '\0';
+                is_error = (strcmp(prefix, "err:") == 0);
+                prefix_checked = true;
+            }
+        }
         if (fwrite(buffer, 1, (size_t)received, stdout) != (size_t)received) {
             close(fd);
             return 1;
@@ -268,5 +286,5 @@ int main(int argc, char **argv)
     }
 
     close(fd);
-    return 0;
+    return is_error ? 1 : 0;
 }

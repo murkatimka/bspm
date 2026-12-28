@@ -90,6 +90,10 @@ typedef struct {
     bool is_hidden;
     bool has_saved_frame;
     TreeRect saved_frame;
+    bool has_cached_app_id;
+    bool has_cached_title;
+    char app_id[128];
+    char title[256];
 } TrackedWindow;
 
 typedef struct {
@@ -321,7 +325,9 @@ bool daemon_display_unavailable(const Daemon *daemon);
 void ws_on_app_launch(pid_t pid, void *ctx);
 void ws_on_app_activate(pid_t pid, void *ctx);
 void ws_on_app_hide(pid_t pid, void *ctx);
+bool tracked_copy_app_id_for_pid(const Daemon *daemon, pid_t pid, char *out, size_t cap);
 void ws_on_app_unhide(pid_t pid, void *ctx);
+void ws_on_app_terminate(pid_t pid, void *ctx);
 void ws_on_sleep(void *ctx);
 void ws_on_wake(void *ctx);
 void ws_on_screen_lock(void *ctx);

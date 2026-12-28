@@ -15,6 +15,7 @@ static volatile sig_atomic_t g_signal_write_fd = -1;
 
 static AppObserver *find_observer(Daemon *daemon, pid_t pid);
 static void ensure_observer(Daemon *daemon, pid_t pid);
+static void remove_observer(Daemon *daemon, pid_t pid);
 static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element,
                                   CFStringRef notification, void *context);
 static void schedule_display_reconfig(Daemon *daemon);
@@ -204,6 +205,19 @@ void ws_on_app_unhide(pid_t pid, void *ctx)
     }
 }
 
+void ws_on_app_terminate(pid_t pid, void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    if (daemon == NULL || daemon->shutting_down || pid <= 0) {
+        return;
+    }
+    bool had_observer = find_observer(daemon, pid) != NULL;
+    remove_observer(daemon, pid);
+    if (had_observer && !daemon_display_unavailable(daemon)) {
+        request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+    }
+}
+
 void ws_on_sleep(void *ctx)
 {
     Daemon *daemon = (Daemon *)ctx;
@@ -223,6 +237,8 @@ void ws_on_wake(void *ctx)
     daemon->system_asleep = false;
     daemon->wake_grace_until = CFAbsoluteTimeGetCurrent() + WAKE_GRACE_SEC;
     if (!daemon->screen_locked) {
+        daemon->retry_sync_attempts = 0;
+        daemon->retry_needed = false;
         schedule_display_reconfig(daemon);
         request_retry_sync(daemon, 0.35);
     }
@@ -247,6 +263,8 @@ void ws_on_screen_unlock(void *ctx)
     daemon->screen_locked = false;
     daemon->wake_grace_until = CFAbsoluteTimeGetCurrent() + WAKE_GRACE_SEC;
     if (!daemon->system_asleep) {
+        daemon->retry_sync_attempts = 0;
+        daemon->retry_needed = false;
         schedule_display_reconfig(daemon);
         request_retry_sync(daemon, 0.35);
     }
@@ -284,6 +302,26 @@ static void ensure_observer(Daemon *daemon, pid_t pid)
     daemon->observers[daemon->observer_count].pid = pid;
     daemon->observers[daemon->observer_count].observer = handle;
     daemon->observer_count++;
+}
+
+static void remove_observer(Daemon *daemon, pid_t pid)
+{
+    if (daemon == NULL || pid <= 0) {
+        return;
+    }
+    for (size_t i = 0; i < daemon->observer_count; i++) {
+        if (daemon->observers[i].pid == pid) {
+            if (daemon->observers[i].observer != NULL) {
+                ax_observer_destroy(daemon->observers[i].observer);
+            }
+            size_t last = daemon->observer_count - 1;
+            if (i != last) {
+                daemon->observers[i] = daemon->observers[last];
+            }
+            daemon->observer_count = last;
+            return;
+        }
+    }
 }
 
 void detach_node_notifications(Daemon *daemon, Node *node, pid_t pid)
@@ -845,10 +883,11 @@ void request_retry_sync(Daemon *daemon, double delay)
     if (daemon == NULL || daemon->shutting_down) {
         return;
     }
-    daemon->retry_needed = true;
     if (daemon->retry_sync_attempts >= MAX_RETRY_SYNC_ATTEMPTS) {
+        daemon->retry_needed = daemon->in_retry_sync;
         return;
     }
+    daemon->retry_needed = true;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     CFAbsoluteTime fire_date = now + (delay > 0.0 ? delay : 0.0);
     if (daemon->retry_sync_timer != NULL &&

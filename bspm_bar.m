@@ -1,6 +1,8 @@
 #import <AppKit/AppKit.h>
 
 #include <errno.h>
+#include <crt_externs.h>
+#include <spawn.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -12,6 +14,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define RECONNECT_DELAY_SEC 2
@@ -33,6 +38,7 @@ static _Atomic bool g_shutting_down = false;
 @property (nonatomic, copy) NSString *statusTitle;
 @property (nonatomic, copy) NSString *warningText;
 @property (nonatomic, assign) uint64_t warningToken;
+@property (nonatomic, assign) BOOL serviceBusy;
 
 - (void)setup;
 - (void)applyStatusLine:(NSString *)line;
@@ -42,6 +48,9 @@ static _Atomic bool g_shutting_down = false;
 - (void)rebuildMenu;
 - (void)selectDesktop:(NSMenuItem *)sender;
 - (void)toggleLayout:(NSMenuItem *)sender;
+- (void)stopDaemon:(NSMenuItem *)sender;
+- (void)startDaemon:(NSMenuItem *)sender;
+- (void)restartDaemon:(NSMenuItem *)sender;
 - (void)quitApp:(NSMenuItem *)sender;
 - (void)sendCommand:(NSString *)command;
 
@@ -125,6 +134,140 @@ static bool send_command(const char *command)
     return ok;
 }
 
+static bool quit_daemon_and_wait(int timeout_ms)
+{
+    int fd = open_socket_connection();
+    if (fd < 0) {
+        return false;
+    }
+
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    pid_t pid = 0;
+    socklen_t pid_len = (socklen_t)sizeof(pid);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pid_len) != 0 ||
+        pid_len != (socklen_t)sizeof(pid)) {
+        pid = 0;
+    }
+
+    static const char quit_cmd[] = "quit\n";
+    if (!write_all(fd, quit_cmd, sizeof(quit_cmd) - 1)) {
+        close(fd);
+        return false;
+    }
+
+    char reply[64];
+    size_t total = 0;
+    while (total < sizeof(reply) - 1) {
+        ssize_t got = recv(fd, reply + total, sizeof(reply) - 1 - total, 0);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (got == 0) {
+            break;
+        }
+        total += (size_t)got;
+        if (memchr(reply, '\n', total) != NULL) {
+            break;
+        }
+    }
+    reply[total] = '\0';
+    close(fd);
+
+    if (total < 2 || strncmp(reply, "ok", 2) != 0) {
+        return false;
+    }
+    if (pid <= 0) {
+        return true;
+    }
+
+    struct timespec pause_ts = {0, 50000000L};
+    for (int elapsed = 0; elapsed < timeout_ms; elapsed += 50) {
+        if (kill(pid, 0) != 0 && (errno == ESRCH || errno == EPERM)) {
+            return true;
+        }
+        (void)nanosleep(&pause_ts, NULL);
+    }
+    return false;
+}
+
+static bool launchctl_kickstart_bspm(void)
+{
+    char target[64];
+    int written = snprintf(target, sizeof(target),
+                           "gui/%u/com.local.bspm", (unsigned)getuid());
+    if (written <= 0 || (size_t)written >= sizeof(target)) {
+        return false;
+    }
+
+    bool ok = false;
+    posix_spawnattr_t attr;
+    bool attr_init = false;
+    posix_spawn_file_actions_t actions;
+    bool actions_init = false;
+
+    if (posix_spawnattr_init(&attr) != 0) {
+        goto cleanup;
+    }
+    attr_init = true;
+
+    sigset_t default_sigs;
+    (void)sigemptyset(&default_sigs);
+    (void)sigaddset(&default_sigs, SIGCHLD);
+    (void)sigaddset(&default_sigs, SIGPIPE);
+    (void)sigaddset(&default_sigs, SIGINT);
+    (void)sigaddset(&default_sigs, SIGTERM);
+    if (posix_spawnattr_setsigdefault(&attr, &default_sigs) != 0 ||
+        posix_spawnattr_setflags(&attr, (short)(POSIX_SPAWN_SETSIGDEF |
+                                                POSIX_SPAWN_CLOEXEC_DEFAULT)) != 0) {
+        goto cleanup;
+    }
+
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        goto cleanup;
+    }
+    actions_init = true;
+
+    if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
+                                         O_RDONLY, 0) != 0 ||
+        posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO) != 0 ||
+        posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO) != 0) {
+        goto cleanup;
+    }
+
+    pid_t pid = 0;
+    char *const args[] = {"/bin/launchctl", "kickstart", target, NULL};
+    if (posix_spawn(&pid, "/bin/launchctl", &actions, &attr, args,
+                    *_NSGetEnviron()) != 0) {
+        goto cleanup;
+    }
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        ok = true;
+    }
+
+cleanup:
+    if (actions_init) {
+        (void)posix_spawn_file_actions_destroy(&actions);
+    }
+    if (attr_init) {
+        (void)posix_spawnattr_destroy(&attr);
+    }
+    return ok;
+}
+
 static void shutdown_active_socket(void)
 {
     atomic_store(&g_shutting_down, true);
@@ -148,6 +291,7 @@ static void shutdown_active_socket(void)
         self.statusTitle = nil;
         self.warningText = nil;
         self.warningToken = 0;
+        self.serviceBusy = NO;
     }
     return self;
 }
@@ -308,6 +452,7 @@ static void shutdown_active_socket(void)
                                                keyEquivalent:@""];
         item.target = self;
         item.tag = i;
+        item.enabled = self.isConnected;
         item.state = (i == self.activeDesktop) ? NSControlStateValueOn
                                                : NSControlStateValueOff;
         [menu addItem:item];
@@ -320,7 +465,33 @@ static void shutdown_active_socket(void)
                                                         action:@selector(toggleLayout:)
                                                  keyEquivalent:@""];
     layoutItem.target = self;
+    layoutItem.enabled = self.isConnected;
     [menu addItem:layoutItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    if (self.isConnected) {
+        NSMenuItem *restartItem = [[NSMenuItem alloc] initWithTitle:@"Restart bspm"
+                                                             action:@selector(restartDaemon:)
+                                                      keyEquivalent:@""];
+        restartItem.target = self;
+        restartItem.enabled = !self.serviceBusy;
+        [menu addItem:restartItem];
+
+        NSMenuItem *stopItem = [[NSMenuItem alloc] initWithTitle:@"Stop bspm"
+                                                          action:@selector(stopDaemon:)
+                                                   keyEquivalent:@""];
+        stopItem.target = self;
+        stopItem.enabled = !self.serviceBusy;
+        [menu addItem:stopItem];
+    } else {
+        NSMenuItem *startItem = [[NSMenuItem alloc] initWithTitle:@"Start bspm"
+                                                           action:@selector(startDaemon:)
+                                                    keyEquivalent:@""];
+        startItem.target = self;
+        startItem.enabled = !self.serviceBusy;
+        [menu addItem:startItem];
+    }
 
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -345,6 +516,84 @@ static void shutdown_active_socket(void)
     (void)sender;
     [self sendCommand:_layoutMaster ? @"config layout bsp\n"
                                     : @"config layout master\n"];
+}
+
+- (void)stopDaemon:(NSMenuItem *)sender
+{
+    (void)sender;
+    if (self.serviceBusy) {
+        return;
+    }
+    self.serviceBusy = YES;
+    [self rebuildMenu];
+    __weak BarController *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        bool ok = quit_daemon_and_wait(5000);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BarController *strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            strongSelf.serviceBusy = NO;
+            if (!ok) {
+                [strongSelf showWarning:@"stop failed"];
+            }
+            [strongSelf rebuildMenu];
+        });
+    });
+}
+
+- (void)startDaemon:(NSMenuItem *)sender
+{
+    (void)sender;
+    if (self.serviceBusy) {
+        return;
+    }
+    self.serviceBusy = YES;
+    [self rebuildMenu];
+    __weak BarController *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        bool ok = launchctl_kickstart_bspm();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BarController *strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            strongSelf.serviceBusy = NO;
+            if (!ok) {
+                [strongSelf showWarning:@"start failed"];
+            }
+            [strongSelf rebuildMenu];
+        });
+    });
+}
+
+- (void)restartDaemon:(NSMenuItem *)sender
+{
+    (void)sender;
+    if (self.serviceBusy) {
+        return;
+    }
+    self.serviceBusy = YES;
+    [self rebuildMenu];
+    __weak BarController *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        bool stopped = quit_daemon_and_wait(5000);
+        bool started = stopped ? launchctl_kickstart_bspm() : false;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BarController *strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            strongSelf.serviceBusy = NO;
+            if (!stopped) {
+                [strongSelf showWarning:@"stop failed"];
+            } else if (!started) {
+                [strongSelf showWarning:@"start failed"];
+            }
+            [strongSelf rebuildMenu];
+        });
+    });
 }
 
 - (void)quitApp:(NSMenuItem *)sender

@@ -925,14 +925,19 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
             return;
         }
         if (master_ratio_changed) {
+            if (daemon->layout_mode == TREE_LAYOUT_MASTER_STACK &&
+                active_desktop_violates_learned_min_size(daemon)) {
+                daemon->master_ratio = prev_master_ratio;
+                relayout_desktop_tree(daemon, daemon->active_desktop);
+                snprintf(response, response_size, "ok\n");
+                return;
+            }
             apply_desktop_frames(daemon, daemon->active_desktop, true);
             if (daemon->layout_mode == TREE_LAYOUT_MASTER_STACK &&
                 active_desktop_has_min_size_overflow(daemon)) {
                 daemon->master_ratio = prev_master_ratio;
                 apply_desktop_frames(daemon, daemon->active_desktop, true);
-                daemon->last_warn_time = CFAbsoluteTimeGetCurrent();
-                broadcast_warning(daemon, "Min size reached");
-                snprintf(response, response_size, "warn: min size reached\n");
+                snprintf(response, response_size, "ok\n");
                 return;
             }
             broadcast_status(daemon);
@@ -1134,6 +1139,15 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                         snprintf(response, response_size, "ok\n");
                         return;
                     }
+                    if (active_desktop_violates_learned_min_size(daemon)) {
+                        target->stack_weight = prev_target_weight;
+                        if (partner != NULL) {
+                            partner->stack_weight = prev_partner_weight;
+                        }
+                        relayout_desktop_tree(daemon, daemon->active_desktop);
+                        snprintf(response, response_size, "ok\n");
+                        return;
+                    }
                     apply_desktop_frames(daemon, daemon->active_desktop,
                                          true);
                     if (active_desktop_has_min_size_overflow(daemon)) {
@@ -1143,11 +1157,7 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                         }
                         apply_desktop_frames(daemon,
                                              daemon->active_desktop, true);
-                        daemon->last_warn_time =
-                            CFAbsoluteTimeGetCurrent();
-                        broadcast_warning(daemon, "Min size reached");
-                        snprintf(response, response_size,
-                                 "warn: min size reached\n");
+                        snprintf(response, response_size, "ok\n");
                         return;
                     }
                     state_save(daemon);
@@ -1173,17 +1183,19 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                     snprintf(response, response_size, "ok\n");
                     return;
                 }
+                if (active_desktop_violates_learned_min_size(daemon)) {
+                    restore_ratio_snapshot(&ratio_snapshot);
+                    relayout_desktop_tree(daemon, daemon->active_desktop);
+                    snprintf(response, response_size, "ok\n");
+                    return;
+                }
                 apply_desktop_frames(daemon, daemon->active_desktop,
                                      true);
                 if (active_desktop_has_min_size_overflow(daemon)) {
                     restore_ratio_snapshot(&ratio_snapshot);
                     apply_desktop_frames(daemon, daemon->active_desktop,
                                          true);
-                    daemon->last_warn_time =
-                        CFAbsoluteTimeGetCurrent();
-                    broadcast_warning(daemon, "Min size reached");
-                    snprintf(response, response_size,
-                             "warn: min size reached\n");
+                    snprintf(response, response_size, "ok\n");
                     return;
                 }
                 state_save(daemon);
@@ -1212,14 +1224,17 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                     new_ratio = 0.75;
                 }
                 daemon->master_ratio = new_ratio;
+                if (active_desktop_violates_learned_min_size(daemon)) {
+                    daemon->master_ratio = prev_ratio;
+                    relayout_desktop_tree(daemon, daemon->active_desktop);
+                    snprintf(response, response_size, "ok\n");
+                    return;
+                }
                 apply_desktop_frames(daemon, daemon->active_desktop, true);
                 if (active_desktop_has_min_size_overflow(daemon)) {
                     daemon->master_ratio = prev_ratio;
                     apply_desktop_frames(daemon, daemon->active_desktop, true);
-                    daemon->last_warn_time = CFAbsoluteTimeGetCurrent();
-                    broadcast_warning(daemon, "Min size reached");
-                    snprintf(response, response_size,
-                             "warn: min size reached\n");
+                    snprintf(response, response_size, "ok\n");
                     return;
                 }
                 state_save(daemon);
@@ -1239,15 +1254,21 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
                 snprintf(response, response_size, "err: cannot resize\n");
                 return;
             }
+            if (active_desktop_violates_learned_min_size(daemon)) {
+                if (resize_ancestor != NULL) {
+                    resize_ancestor->split_ratio = prev_split_ratio;
+                }
+                relayout_desktop_tree(daemon, daemon->active_desktop);
+                snprintf(response, response_size, "ok\n");
+                return;
+            }
             apply_desktop_frames(daemon, daemon->active_desktop, true);
             if (active_desktop_has_min_size_overflow(daemon)) {
                 if (resize_ancestor != NULL) {
                     resize_ancestor->split_ratio = prev_split_ratio;
                 }
                 apply_desktop_frames(daemon, daemon->active_desktop, true);
-                daemon->last_warn_time = CFAbsoluteTimeGetCurrent();
-                broadcast_warning(daemon, "Min size reached");
-                snprintf(response, response_size, "warn: min size reached\n");
+                snprintf(response, response_size, "ok\n");
                 return;
             }
             state_save(daemon);

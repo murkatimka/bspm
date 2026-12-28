@@ -676,6 +676,10 @@ static bool apply_visible_walk(Daemon *daemon, Node *node,
         return true;
     }
     TreeRect r = node->rect;
+    if (tracked != NULL) {
+        tracked->last_applied_w = r.width;
+        tracked->last_applied_h = r.height;
+    }
     return ax_move_resize((AXUIElementRef)node->ax_ref,
                           CGRectMake(r.x, r.y, r.width, r.height));
 }
@@ -739,8 +743,9 @@ static bool node_has_min_size_overflow(Daemon *d, const Node *node)
         return false;
     }
     if (!node_is_leaf(node)) {
-        return node_has_min_size_overflow(d, node->first_child) ||
-               node_has_min_size_overflow(d, node->second_child);
+        bool first = node_has_min_size_overflow(d, node->first_child);
+        bool second = node_has_min_size_overflow(d, node->second_child);
+        return first || second;
     }
     if (node->floating || node->hidden || node->ax_ref == NULL) {
         return false;
@@ -752,18 +757,29 @@ static bool node_has_min_size_overflow(Daemon *d, const Node *node)
     if (ax_window_is_minimized((AXUIElementRef)node->ax_ref)) {
         return false;
     }
-    double ax_x = 0.0;
-    double ax_y = 0.0;
     double ax_w = 0.0;
     double ax_h = 0.0;
-    if (!ax_get_window_frame((AXUIElementRef)node->ax_ref,
-                             &ax_x, &ax_y, &ax_w, &ax_h)) {
+    if (!ax_get_window_size_live((AXUIElementRef)node->ax_ref,
+                                 &ax_w, &ax_h)) {
         return false;
     }
-    (void)ax_x;
-    (void)ax_y;
-    return ax_w > node->rect.width + MIN_SIZE_OVERFLOW_PX ||
-           ax_h > node->rect.height + MIN_SIZE_OVERFLOW_PX;
+    bool w_over = ax_w > node->rect.width + MIN_SIZE_OVERFLOW_PX;
+    bool h_over = ax_h > node->rect.height + MIN_SIZE_OVERFLOW_PX;
+    if (tracked != NULL) {
+        if (w_over) {
+            tracked->learned_min_w = ax_w;
+        } else if (tracked->learned_min_w > 0.0 &&
+                   ax_w < tracked->learned_min_w - 4.0) {
+            tracked->learned_min_w = 0.0;
+        }
+        if (h_over) {
+            tracked->learned_min_h = ax_h;
+        } else if (tracked->learned_min_h > 0.0 &&
+                   ax_h < tracked->learned_min_h - 4.0) {
+            tracked->learned_min_h = 0.0;
+        }
+    }
+    return w_over || h_over;
 }
 
 bool active_desktop_has_min_size_overflow(Daemon *d)
@@ -773,6 +789,58 @@ bool active_desktop_has_min_size_overflow(Daemon *d)
     }
     return node_has_min_size_overflow(
         d, d->desktops[d->active_desktop].tree.root);
+}
+
+static bool node_violates_learned_min_size(Daemon *d, const Node *node)
+{
+    if (node == NULL) {
+        return false;
+    }
+    if (!node_is_leaf(node)) {
+        return node_violates_learned_min_size(d, node->first_child) ||
+               node_violates_learned_min_size(d, node->second_child);
+    }
+    if (node->floating || node->hidden || node->ax_ref == NULL) {
+        return false;
+    }
+    TrackedWindow *tracked = tracked_get(d, node->window_id);
+    if (tracked == NULL || tracked->is_hidden) {
+        return false;
+    }
+    if (tracked->learned_min_w <= 0.0 && tracked->learned_min_h <= 0.0) {
+        return false;
+    }
+    bool shrinking_w = tracked->last_applied_w <= 0.0 ||
+                       node->rect.width < tracked->last_applied_w - 0.5;
+    bool shrinking_h = tracked->last_applied_h <= 0.0 ||
+                       node->rect.height < tracked->last_applied_h - 0.5;
+    if (shrinking_w && tracked->learned_min_w > 0.0 &&
+        node->rect.width + MIN_SIZE_OVERFLOW_PX < tracked->learned_min_w) {
+        return true;
+    }
+    if (shrinking_h && tracked->learned_min_h > 0.0 &&
+        node->rect.height + MIN_SIZE_OVERFLOW_PX < tracked->learned_min_h) {
+        return true;
+    }
+    return false;
+}
+
+bool active_desktop_violates_learned_min_size(Daemon *d)
+{
+    if (d == NULL) {
+        return false;
+    }
+    Desktop *desktop = &d->desktops[d->active_desktop];
+    layout_tree_preserve(d, &desktop->tree);
+    return node_violates_learned_min_size(d, desktop->tree.root);
+}
+
+void relayout_desktop_tree(Daemon *daemon, int desktop_index)
+{
+    if (daemon == NULL || desktop_index < 0 || desktop_index >= DESKTOP_COUNT) {
+        return;
+    }
+    layout_tree_preserve(daemon, &daemon->desktops[desktop_index].tree);
 }
 
 static Node *node_by_ax_element_walk(Node *node, AXUIElementRef element, int *desktop_index,
@@ -1682,15 +1750,6 @@ bool sync_windows(Daemon *daemon, bool initial)
 
     if (changed) {
         update_active_desktop(daemon);
-        if (last_added_id != 0 &&
-            count_tiling_leaves(daemon->desktops[daemon->active_desktop].tree.root) >= 2 &&
-            active_desktop_has_min_size_overflow(daemon)) {
-            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-            if (now - daemon->last_warn_time >= WARNING_PASSIVE_INTERVAL_SEC) {
-                daemon->last_warn_time = now;
-                broadcast_warning(daemon, "Try another layout");
-            }
-        }
         if (!initial) {
             uint32_t focus_id = last_added_id;
             if (focus_id == 0 && removed_active_focus) {
@@ -1835,14 +1894,6 @@ bool sync_created_window(Daemon *daemon, AXUIElementRef element)
         }
     } else {
         update_active_desktop(daemon);
-        if (count_tiling_leaves(desktop->tree.root) >= 2 &&
-            active_desktop_has_min_size_overflow(daemon)) {
-            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-            if (now - daemon->last_warn_time >= WARNING_PASSIVE_INTERVAL_SEC) {
-                daemon->last_warn_time = now;
-                broadcast_warning(daemon, "Try another layout");
-            }
-        }
         if (leaf->ax_ref != NULL) {
             focus_window(daemon, (AXUIElementRef)leaf->ax_ref);
         }
@@ -2739,8 +2790,6 @@ static void resize_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
             restore_ratio_snapshot(&ratio_snapshot);
         }
         apply_desktop_frames(d, d->active_desktop, true);
-        d->last_warn_time = CFAbsoluteTimeGetCurrent();
-        broadcast_warning(d, "Min size reached");
     } else {
         state_save(d);
     }

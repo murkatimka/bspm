@@ -980,6 +980,43 @@ bool ax_get_window_frame(AXUIElementRef window, double *x, double *y,
     return true;
 }
 
+bool ax_get_window_size_live(AXUIElementRef window,
+                             double *width, double *height)
+{
+    if (window == NULL) {
+        return false;
+    }
+    pid_t pid = 0;
+    if (AXUIElementGetPid(window, &pid) != kAXErrorSuccess || pid <= 0) {
+        return false;
+    }
+    if (ax_pid_is_throttled(pid)) {
+        return false;
+    }
+    ax_set_messaging_timeout(window);
+    CFTypeRef size_ref = NULL;
+    CGSize size = {0.0, 0.0};
+    AXError err = ax_copy_attribute_pid(window, kAXSizeAttribute,
+                                        &size_ref, pid);
+    bool ok = (err == kAXErrorSuccess &&
+               size_ref != NULL &&
+               CFGetTypeID(size_ref) == AXValueGetTypeID() &&
+               AXValueGetValue((AXValueRef)size_ref, kAXValueCGSizeType, &size));
+    if (size_ref != NULL) {
+        CFRelease(size_ref);
+    }
+    if (!ok || !(size.width > 0.0) || !(size.height > 0.0)) {
+        return false;
+    }
+    if (width != NULL) {
+        *width = size.width;
+    }
+    if (height != NULL) {
+        *height = size.height;
+    }
+    return true;
+}
+
 bool ax_window_is_fullscreen(AXUIElementRef window)
 {
     if (window == NULL) {

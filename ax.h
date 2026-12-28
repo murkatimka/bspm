@@ -61,6 +61,8 @@ bool ax_get_window_frame(AXUIElementRef window, double *x, double *y,
 bool ax_move_resize(AXUIElementRef window, CGRect frame);
 bool ax_get_window_id(AXUIElementRef window, uint32_t *out_wid);
 bool ax_window_is_manageable_element(AXUIElementRef window, CGRect *out_frame);
+bool ax_get_window_size_live(AXUIElementRef window,
+                             double *width, double *height);
 
 /* Move only the window position (no size read or write). */
 bool ax_move_only(AXUIElementRef window, double x, double y);

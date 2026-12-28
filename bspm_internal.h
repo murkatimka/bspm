@@ -90,6 +90,10 @@ typedef struct {
     bool is_hidden;
     bool has_saved_frame;
     TreeRect saved_frame;
+    double learned_min_w;
+    double learned_min_h;
+    double last_applied_w;
+    double last_applied_h;
     bool has_cached_app_id;
     bool has_cached_title;
     char app_id[128];
@@ -258,6 +262,8 @@ bool ascii_case_equal(const char *a, const char *b);
 bool apply_desktop_frames(Daemon *daemon, int desktop_index, bool active);
 double effective_top_padding(const Daemon *daemon);
 bool active_desktop_has_min_size_overflow(Daemon *d);
+bool active_desktop_violates_learned_min_size(Daemon *d);
+void relayout_desktop_tree(Daemon *daemon, int desktop_index);
 Node *find_node_by_ax_element(Daemon *daemon, AXUIElementRef element,
                               int *desktop_index);
 bool node_is_visible_window(Daemon *daemon, Node *node);

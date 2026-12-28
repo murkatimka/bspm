@@ -109,7 +109,7 @@ int main(void)
 
     update_screen_bounds(&daemon);
     for (int i = 0; i < DESKTOP_COUNT; i++) {
-        tree_init(&daemon.desktops[i].tree, daemon.screen_rect);
+        tree_init(&daemon.desktops[i].tree, daemon.work_rect);
         daemon.desktops[i].focused_window_id = 0;
     }
     apply_effective_top_padding(&daemon);
@@ -147,6 +147,7 @@ int main(void)
         .on_wake = ws_on_wake,
         .on_screen_lock = ws_on_screen_lock,
         .on_screen_unlock = ws_on_screen_unlock,
+        .on_screen_params_change = ws_on_screen_params_change,
     };
     workspace_observer_start(&ws_cbs, &daemon);
 

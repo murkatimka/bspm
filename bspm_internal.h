@@ -137,6 +137,8 @@ typedef struct Daemon {
     CFRunLoopTimerRef switch_timer;
     AxParkConfig park_cfg;
     TreeRect screen_rect;
+    TreeRect work_rect;
+    double screen_top_inset;
     double screen_max_x;
     double screen_max_y;
     bool main_display_is_builtin;
@@ -328,6 +330,7 @@ void ws_on_app_hide(pid_t pid, void *ctx);
 bool tracked_copy_app_id_for_pid(const Daemon *daemon, pid_t pid, char *out, size_t cap);
 void ws_on_app_unhide(pid_t pid, void *ctx);
 void ws_on_app_terminate(pid_t pid, void *ctx);
+void ws_on_screen_params_change(void *ctx);
 void ws_on_sleep(void *ctx);
 void ws_on_wake(void *ctx);
 void ws_on_screen_lock(void *ctx);

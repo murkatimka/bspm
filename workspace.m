@@ -103,6 +103,10 @@ static WorkspaceObserver *g_observer = nil;
                    selector:@selector(handleScreenUnlocked:)
                        name:@"com.apple.screenIsUnlocked"
                      object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleScreenParamsChanged:)
+                                                 name:NSApplicationDidChangeScreenParametersNotification
+                                               object:nil];
 }
 
 - (void)stop
@@ -113,6 +117,7 @@ static WorkspaceObserver *g_observer = nil;
     NSDistributedNotificationCenter *distCenter =
         [NSDistributedNotificationCenter defaultCenter];
     [distCenter removeObserver:self];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 - (void)handleDidLaunch:(NSNotification *)note
@@ -298,12 +303,79 @@ static WorkspaceObserver *g_observer = nil;
     }];
 }
 
+- (void)handleScreenParamsChanged:(NSNotification *)note
+{
+    (void)note;
+    [self dispatchOnMain:^{
+        if (g_observer != self) {
+            return;
+        }
+        if (self->_callbacks.on_screen_params_change != NULL) {
+            self->_callbacks.on_screen_params_change(self->_ctx);
+        }
+    }];
+}
+
 @end
+
+static void ensure_app_prohibited(void)
+{
+    if (NSApp == nil) {
+        [NSApplication sharedApplication];
+    }
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+}
+
+bool workspace_get_main_screen_insets(double *out_top, double *out_left,
+                                      double *out_bottom, double *out_right)
+{
+    if (out_top != NULL) *out_top = 0.0;
+    if (out_left != NULL) *out_left = 0.0;
+    if (out_bottom != NULL) *out_bottom = 0.0;
+    if (out_right != NULL) *out_right = 0.0;
+
+    @autoreleasepool {
+        ensure_app_prohibited();
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (screens == nil || screens.count == 0) {
+            return false;
+        }
+        CGDirectDisplayID main_id = CGMainDisplayID();
+        NSScreen *main_screen = nil;
+        for (NSScreen *screen in screens) {
+            NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+            if (num != nil &&
+                (CGDirectDisplayID)[num unsignedIntValue] == main_id) {
+                main_screen = screen;
+                break;
+            }
+        }
+        if (main_screen == nil) {
+            main_screen = screens[0];
+        }
+        NSRect frame = main_screen.frame;
+        NSRect visible = main_screen.visibleFrame;
+        double top = (frame.origin.y + frame.size.height) -
+                     (visible.origin.y + visible.size.height);
+        double left = visible.origin.x - frame.origin.x;
+        double bottom = visible.origin.y - frame.origin.y;
+        double right = (frame.origin.x + frame.size.width) -
+                       (visible.origin.x + visible.size.width);
+        if (top < 0.0) top = 0.0;
+        if (left < 0.0) left = 0.0;
+        if (bottom < 0.0) bottom = 0.0;
+        if (right < 0.0) right = 0.0;
+        if (out_top != NULL) *out_top = top;
+        if (out_left != NULL) *out_left = left;
+        if (out_bottom != NULL) *out_bottom = bottom;
+        if (out_right != NULL) *out_right = right;
+        return true;
+    }
+}
 
 void workspace_observer_start(const WorkspaceCallbacks *callbacks, void *ctx)
 {
-    [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    ensure_app_prohibited();
     if (g_observer != nil) {
         [g_observer stop];
         g_observer = nil;

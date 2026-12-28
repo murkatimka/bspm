@@ -1,4 +1,5 @@
 #include "bspm_internal.h"
+#include "workspace.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -199,13 +200,19 @@ double effective_top_padding(const Daemon *daemon)
     if (daemon == NULL) {
         return DEFAULT_TOP_PADDING;
     }
+    double pad = daemon->top_padding_default;
     if (daemon->main_display_is_builtin && daemon->has_top_padding_builtin) {
-        return daemon->top_padding_builtin;
+        pad = daemon->top_padding_builtin;
+    } else if (!daemon->main_display_is_builtin && daemon->has_top_padding_external) {
+        pad = daemon->top_padding_external;
     }
-    if (!daemon->main_display_is_builtin && daemon->has_top_padding_external) {
-        return daemon->top_padding_external;
+    if (pad < 0.0) {
+        pad = 0.0;
     }
-    return daemon->top_padding_default;
+    if (daemon->screen_top_inset > pad) {
+        pad = daemon->screen_top_inset;
+    }
+    return pad;
 }
 
 void apply_effective_top_padding(Daemon *daemon)
@@ -226,6 +233,12 @@ void update_screen_bounds(Daemon *daemon)
 {
     CGDirectDisplayID main_id = CGMainDisplayID();
     CGRect bounds = CGDisplayBounds(main_id);
+    double top_inset = 0.0;
+    double left_inset = 0.0;
+    double bottom_inset = 0.0;
+    double right_inset = 0.0;
+    (void)workspace_get_main_screen_insets(&top_inset, &left_inset,
+                                           &bottom_inset, &right_inset);
     daemon->main_display_is_builtin = CGDisplayIsBuiltin(main_id) != 0;
     daemon->screen_rect.x = bounds.origin.x;
     daemon->screen_rect.y = bounds.origin.y;
@@ -233,6 +246,13 @@ void update_screen_bounds(Daemon *daemon)
     daemon->screen_rect.height = bounds.size.height;
     daemon->screen_max_x = bounds.origin.x + bounds.size.width;
     daemon->screen_max_y = bounds.origin.y + bounds.size.height;
+    daemon->screen_top_inset = top_inset;
+    double work_w = bounds.size.width - left_inset - right_inset;
+    double work_h = bounds.size.height - bottom_inset;
+    daemon->work_rect.x = bounds.origin.x + left_inset;
+    daemon->work_rect.y = bounds.origin.y;
+    daemon->work_rect.width = work_w > 0.0 ? work_w : 0.0;
+    daemon->work_rect.height = work_h > 0.0 ? work_h : 0.0;
 }
 
 Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index)
@@ -1737,7 +1757,7 @@ void reconfigure_displays(Daemon *daemon)
     update_screen_bounds(daemon);
     apply_effective_top_padding(daemon);
     for (int i = 0; i < DESKTOP_COUNT; i++) {
-        daemon->desktops[i].tree.bounds = daemon->screen_rect;
+        daemon->desktops[i].tree.bounds = daemon->work_rect;
     }
     ax_batch_begin();
     for (int i = 0; i < DESKTOP_COUNT; i++) {

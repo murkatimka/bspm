@@ -218,6 +218,17 @@ void ws_on_app_terminate(pid_t pid, void *ctx)
     }
 }
 
+void ws_on_screen_params_change(void *ctx)
+{
+    Daemon *daemon = (Daemon *)ctx;
+    if (daemon == NULL || daemon->shutting_down) {
+        return;
+    }
+    if (!daemon_display_unavailable(daemon)) {
+        schedule_display_reconfig(daemon);
+    }
+}
+
 void ws_on_sleep(void *ctx)
 {
     Daemon *daemon = (Daemon *)ctx;

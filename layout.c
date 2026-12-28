@@ -1552,16 +1552,10 @@ bool sync_windows(Daemon *daemon, bool initial)
             } else if (rule_state == RULE_STATE_NONE) {
                 AxWindowKind kind =
                     ax_classify_window(list.windows[i].element);
-                if (kind == AX_WIN_INVALID) {
+                if (kind == AX_WIN_INVALID || kind == AX_WIN_UNKNOWN) {
                     need_retry = true;
-                    if (retry_delay > FAST_RETRY_SYNC_DELAY_SEC) {
-                        retry_delay = FAST_RETRY_SYNC_DELAY_SEC;
-                    }
-                    continue;
-                }
-                if (kind == AX_WIN_UNKNOWN) {
-                    need_retry = true;
-                    if (retry_delay > FAST_RETRY_SYNC_DELAY_SEC) {
+                    if (daemon->retry_sync_attempts <= 1 &&
+                        retry_delay > FAST_RETRY_SYNC_DELAY_SEC) {
                         retry_delay = FAST_RETRY_SYNC_DELAY_SEC;
                     }
                     continue;

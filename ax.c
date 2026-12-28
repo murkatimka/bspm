@@ -14,7 +14,9 @@
 
 #define AX_MESSAGING_TIMEOUT_SEC 0.15f
 #define AX_PID_BREAKER_CAP 32
+#define AX_PID_FIRST_BLOCK_SEC 0.08
 #define AX_PID_BLOCK_SEC 1.0
+#define AX_PID_FAIL_RESET_SEC 10.0
 #define AX_EUI_CACHE_CAP 64
 #define AX_EUI_CACHE_TTL 10.0
 #define AX_BATCH_EUI_MAX 16
@@ -39,23 +41,70 @@ static const CFStringRef kAxNotifications[] = {
 typedef struct {
     pid_t pid;
     CFAbsoluteTime blocked_until;
+    CFAbsoluteTime last_error_at;
+    unsigned fail_count;
 } AxPidBlock;
 
-static AxPidBlock g_pid_blocks[32];
+static AxPidBlock g_pid_blocks[AX_PID_BREAKER_CAP];
+static bool g_pid_blocks_dirty = false;
 
 static bool ax_pid_is_throttled(pid_t pid)
 {
-    if (pid <= 0) {
+    if (pid <= 0 || !g_pid_blocks_dirty) {
         return false;
     }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    bool throttled = false;
+    bool any_live = false;
     for (size_t i = 0; i < AX_PID_BREAKER_CAP; i++) {
+        if (g_pid_blocks[i].pid == 0) {
+            continue;
+        }
+        if (g_pid_blocks[i].blocked_until <= now &&
+            now - g_pid_blocks[i].last_error_at > AX_PID_FAIL_RESET_SEC) {
+            g_pid_blocks[i].pid = 0;
+            g_pid_blocks[i].blocked_until = 0.0;
+            g_pid_blocks[i].last_error_at = 0.0;
+            g_pid_blocks[i].fail_count = 0;
+            continue;
+        }
+        any_live = true;
         if (g_pid_blocks[i].pid == pid &&
             now < g_pid_blocks[i].blocked_until) {
-            return true;
+            throttled = true;
         }
     }
-    return false;
+    if (!any_live) {
+        g_pid_blocks_dirty = false;
+    }
+    return throttled;
+}
+
+static void ax_pid_clear_error(pid_t pid)
+{
+    if (pid <= 0 || !g_pid_blocks_dirty) {
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    bool any_live = false;
+    for (size_t i = 0; i < AX_PID_BREAKER_CAP; i++) {
+        if (g_pid_blocks[i].pid == 0) {
+            continue;
+        }
+        if (g_pid_blocks[i].pid == pid ||
+            (g_pid_blocks[i].blocked_until <= now &&
+             now - g_pid_blocks[i].last_error_at > AX_PID_FAIL_RESET_SEC)) {
+            g_pid_blocks[i].pid = 0;
+            g_pid_blocks[i].blocked_until = 0.0;
+            g_pid_blocks[i].last_error_at = 0.0;
+            g_pid_blocks[i].fail_count = 0;
+            continue;
+        }
+        any_live = true;
+    }
+    if (!any_live) {
+        g_pid_blocks_dirty = false;
+    }
 }
 
 static void ax_pid_record_error(pid_t pid, AXError err)
@@ -89,18 +138,35 @@ static void ax_pid_record_error(pid_t pid, AXError err)
             }
         }
     }
+    unsigned prev_fails = 0;
+    if (g_pid_blocks[slot].pid == pid &&
+        now - g_pid_blocks[slot].last_error_at <= AX_PID_FAIL_RESET_SEC) {
+        prev_fails = g_pid_blocks[slot].fail_count;
+    }
+    unsigned next_fails = prev_fails < 100u ? prev_fails + 1u : prev_fails;
+    double block_sec = next_fails == 1u ? AX_PID_FIRST_BLOCK_SEC : AX_PID_BLOCK_SEC;
     g_pid_blocks[slot].pid = pid;
-    g_pid_blocks[slot].blocked_until = now + AX_PID_BLOCK_SEC;
+    g_pid_blocks[slot].fail_count = next_fails;
+    g_pid_blocks[slot].last_error_at = now;
+    g_pid_blocks[slot].blocked_until = now + block_sec;
+    g_pid_blocks_dirty = true;
 }
 
-static void ax_note_error_for_element(AXUIElementRef element, AXError err)
+static void ax_note_result_for_element(AXUIElementRef element, AXError err)
 {
-    if (err != kAXErrorCannotComplete || element == NULL) {
+    if (element == NULL) {
         return;
     }
-    pid_t pid = 0;
-    if (AXUIElementGetPid(element, &pid) == kAXErrorSuccess) {
-        ax_pid_record_error(pid, err);
+    if (err == kAXErrorCannotComplete) {
+        pid_t pid = 0;
+        if (AXUIElementGetPid(element, &pid) == kAXErrorSuccess) {
+            ax_pid_record_error(pid, err);
+        }
+    } else if (err == kAXErrorSuccess && g_pid_blocks_dirty) {
+        pid_t pid = 0;
+        if (AXUIElementGetPid(element, &pid) == kAXErrorSuccess) {
+            ax_pid_clear_error(pid);
+        }
     }
 }
 
@@ -114,7 +180,7 @@ AXError ax_copy_attribute_value(AXUIElementRef element, CFStringRef attribute,
     }
     ax_set_messaging_timeout(element);
     AXError err = AXUIElementCopyAttributeValue(element, attribute, out_value);
-    ax_note_error_for_element(element, err);
+    ax_note_result_for_element(element, err);
     return err;
 }
 
@@ -135,6 +201,8 @@ static AXError ax_copy_attribute_pid(AXUIElementRef element,
     AXError err = AXUIElementCopyAttributeValue(element, attribute, out_value);
     if (err == kAXErrorCannotComplete) {
         ax_pid_record_error(pid, err);
+    } else if (err == kAXErrorSuccess) {
+        ax_pid_clear_error(pid);
     }
     return err;
 }
@@ -146,6 +214,8 @@ static AXError ax_set_attribute_pid(AXUIElementRef element,
     AXError err = AXUIElementSetAttributeValue(element, attribute, value);
     if (err == kAXErrorCannotComplete) {
         ax_pid_record_error(pid, err);
+    } else if (err == kAXErrorSuccess) {
+        ax_pid_clear_error(pid);
     }
     return err;
 }
@@ -155,7 +225,7 @@ static AXError ax_is_attribute_settable(AXUIElementRef element,
                                         Boolean *settable)
 {
     AXError err = AXUIElementIsAttributeSettable(element, attribute, settable);
-    ax_note_error_for_element(element, err);
+    ax_note_result_for_element(element, err);
     return err;
 }
 
@@ -166,6 +236,8 @@ static AXError ax_is_attribute_settable_pid(AXUIElementRef element,
     AXError err = AXUIElementIsAttributeSettable(element, attribute, settable);
     if (err == kAXErrorCannotComplete) {
         ax_pid_record_error(pid, err);
+    } else if (err == kAXErrorSuccess) {
+        ax_pid_clear_error(pid);
     }
     return err;
 }
@@ -452,9 +524,6 @@ static void ax_eui_disable(pid_t pid, AXUIElementRef *out_restore_app)
     } else {
         if (eui_ref != NULL) {
             CFRelease(eui_ref);
-        }
-        if (err == kAXErrorCannotComplete) {
-            ax_pid_record_error(pid, err);
         }
         CFRelease(app);
         return;
@@ -1768,9 +1837,6 @@ AxWindowKind ax_classify_window(AXUIElementRef window)
 
     CFTypeRef role_ref = NULL;
     AXError err = ax_copy_attribute_pid(window, kAXRoleAttribute, &role_ref, pid);
-    if (err == kAXErrorCannotComplete) {
-        ax_pid_record_error(pid, err);
-    }
     bool is_window = err == kAXErrorSuccess &&
                      role_ref != NULL &&
                      CFGetTypeID(role_ref) == CFStringGetTypeID() &&
@@ -1788,7 +1854,6 @@ AxWindowKind ax_classify_window(AXUIElementRef window)
         if (subrole_ref != NULL) {
             CFRelease(subrole_ref);
         }
-        ax_pid_record_error(pid, err);
         return AX_WIN_INVALID;
     }
     bool standard = false;
@@ -1835,7 +1900,6 @@ AxWindowKind ax_classify_window(AXUIElementRef window)
     AXError settable_err = ax_is_attribute_settable_pid(window, kAXSizeAttribute,
                                                         &settable, pid);
     if (settable_err == kAXErrorCannotComplete) {
-        ax_pid_record_error(pid, settable_err);
         return AX_WIN_INVALID;
     }
     if (settable_err == kAXErrorSuccess && !settable) {
@@ -1984,6 +2048,9 @@ bool ax_focus(AXUIElementRef window)
     if (raise_err == kAXErrorCannotComplete) {
         ax_pid_record_error(pid, raise_err);
         return false;
+    }
+    if (raise_err == kAXErrorSuccess) {
+        ax_pid_clear_error(pid);
     }
     if (raise_err != kAXErrorSuccess) {
         ok = false;

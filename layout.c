@@ -1717,6 +1717,141 @@ bool sync_windows(Daemon *daemon, bool initial)
     return true;
 }
 
+bool sync_created_window(Daemon *daemon, AXUIElementRef element)
+{
+    if (daemon == NULL || element == NULL || daemon->syncing ||
+        daemon->is_applying_layout || daemon_display_unavailable(daemon)) {
+        return false;
+    }
+    pid_t pid = 0;
+    if (AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid <= 0) {
+        return false;
+    }
+    uint32_t window_id = 0;
+    if (!ax_get_window_id(element, &window_id) || window_id == 0) {
+        return false;
+    }
+    if (find_node_anywhere(daemon, window_id, NULL) != NULL ||
+        find_node_by_ax_element(daemon, element, NULL) != NULL ||
+        scratchpad_find_by_window_id(daemon, window_id) >= 0 ||
+        scratchpad_find_by_ax(daemon, element) >= 0 ||
+        ignored_cache_contains(daemon, window_id)) {
+        return true;
+    }
+
+    CGRect frame = CGRectZero;
+    if (!ax_window_is_manageable_element(element, &frame)) {
+        AxWindowKind probe_kind = ax_classify_window(element);
+        if (probe_kind == AX_WIN_DIALOG_OR_POPUP) {
+            (void)ignored_cache_add(daemon, window_id);
+        } else {
+            request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+        }
+        return true;
+    }
+
+    RuleState rule_state = RULE_STATE_NONE;
+    int rule_desktop = -1;
+    resolve_window_rule(daemon, pid, element, &rule_state, &rule_desktop);
+    if (rule_state == RULE_STATE_IGNORE) {
+        (void)ignored_cache_add(daemon, window_id);
+        return true;
+    }
+
+    bool floating = false;
+    if (rule_state == RULE_STATE_FLOATING) {
+        floating = true;
+    } else if (rule_state == RULE_STATE_TILED) {
+        floating = false;
+    } else {
+        AxWindowKind kind = ax_classify_window(element);
+        if (kind == AX_WIN_INVALID || kind == AX_WIN_UNKNOWN) {
+            request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+            return true;
+        }
+        if (kind == AX_WIN_DIALOG_OR_POPUP) {
+            (void)ignored_cache_add(daemon, window_id);
+            return true;
+        }
+        floating = (kind == AX_WIN_NON_RESIZABLE);
+    }
+
+    int target_index = rule_desktop >= 0 ? rule_desktop : daemon->active_desktop;
+    if (target_index < 0 || target_index >= DESKTOP_COUNT) {
+        target_index = daemon->active_desktop;
+    }
+    Desktop *desktop = &daemon->desktops[target_index];
+
+    TreeRect float_rect = {frame.origin.x, frame.origin.y,
+                           frame.size.width, frame.size.height};
+    bool have_float_rect =
+        floating && frame.size.width > 0.0 && frame.size.height > 0.0;
+
+    Node *target = desktop_insert_target(desktop);
+    Node *leaf = insert_window(daemon, desktop, target, window_id, element,
+                               floating, have_float_rect ? &float_rect : NULL);
+    if (leaf == NULL) {
+        request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+        return true;
+    }
+    observe_window(daemon, window_id, pid, element);
+
+    TrackedWindow *tracked = tracked_get(daemon, window_id);
+    if (tracked != NULL) {
+        char cached_app_id[128] = {0};
+        if (!tracked_copy_app_id_for_pid(daemon, pid, cached_app_id,
+                                         sizeof(cached_app_id))) {
+            resolve_app_id(pid, cached_app_id, sizeof(cached_app_id));
+        }
+        if (cached_app_id[0] != '\0') {
+            size_t aid_len = strlen(cached_app_id);
+            if (aid_len >= sizeof(tracked->app_id)) {
+                aid_len = sizeof(tracked->app_id) - 1;
+            }
+            memcpy(tracked->app_id, cached_app_id, aid_len);
+            tracked->app_id[aid_len] = '\0';
+            tracked->has_cached_app_id = true;
+        }
+        char cached_title[256] = {0};
+        (void)ax_get_window_title(element, cached_title, sizeof(cached_title));
+        size_t ttl_len = strlen(cached_title);
+        if (ttl_len >= sizeof(tracked->title)) {
+            ttl_len = sizeof(tracked->title) - 1;
+        }
+        memcpy(tracked->title, cached_title, ttl_len);
+        tracked->title[ttl_len] = '\0';
+        tracked->has_cached_title = true;
+        if (floating && have_float_rect) {
+            tracked->saved_frame = float_rect;
+            tracked->has_saved_frame = true;
+        }
+        tracked->is_hidden = false;
+    }
+
+    desktop_set_focus(desktop, window_id);
+    if (target_index != daemon->active_desktop) {
+        if (!move_node_hidden(daemon, leaf)) {
+            request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+        }
+    } else {
+        update_active_desktop(daemon);
+        if (count_tiling_leaves(desktop->tree.root) >= 2 &&
+            active_desktop_has_min_size_overflow(daemon)) {
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (now - daemon->last_warn_time >= WARNING_PASSIVE_INTERVAL_SEC) {
+                daemon->last_warn_time = now;
+                broadcast_warning(daemon, "Try another layout");
+            }
+        }
+        if (leaf->ax_ref != NULL) {
+            focus_window(daemon, (AXUIElementRef)leaf->ax_ref);
+        }
+    }
+    broadcast_status(daemon);
+    state_save(daemon);
+    return true;
+}
+
 bool resolve_target_node(Daemon *daemon, Desktop *desktop, Node *current,
                          const char *arg, Node **target)
 {

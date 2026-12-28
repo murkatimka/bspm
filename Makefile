@@ -13,7 +13,7 @@ BSPM_HDRS := bspm_internal.h tree.h ax.h workspace.h
 
 all: bspm bspc bspm-bar
 
-bspm: $(BSPM_OBJS) tree.o ax.o workspace.o
+bspm: $(BSPM_OBJS) tree.o ax.o skylight.o workspace.o
 	$(CC) $(CFLAGS) $^ -o $@ $(FRAMEWORKS)
 	@if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"$(CODESIGN_IDENTITY)"'; then \
 		codesign --force --sign "$(CODESIGN_IDENTITY)" --identifier "com.local.bspm" $@; \
@@ -33,8 +33,11 @@ $(BSPM_OBJS): %.o: %.c $(BSPM_HDRS)
 workspace.o: workspace.m workspace.h
 	$(CC) $(OBJCFLAGS) -c workspace.m -o $@
 
-ax.o: ax.c ax.h
+ax.o: ax.c ax.h skylight.h
 	$(CC) $(CFLAGS) -c ax.c -o $@
+
+skylight.o: skylight.c skylight.h
+	$(CC) $(CFLAGS) -c skylight.c -o $@
 
 bspc.o: bspc.c
 	$(CC) $(CFLAGS) -c bspc.c -o $@

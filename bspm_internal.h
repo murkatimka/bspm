@@ -34,7 +34,7 @@
 #define DESTROY_FOCUS_RECHECK_SEC 0.120
 #define RETRY_SYNC_DELAY_SEC 1.10
 #define WAKE_GRACE_SEC 2.5
-#define FAST_RETRY_SYNC_DELAY_SEC 0.04
+#define FAST_RETRY_SYNC_DELAY_SEC 0.015
 #define RETRY_UNKNOWN_SUBROLE_DELAY_SEC 0.50
 #define MAX_RETRY_SYNC_ATTEMPTS 6
 #define MAX_WINDOW_RULES 64
@@ -236,6 +236,7 @@ typedef struct {
 Node *find_node_anywhere(Daemon *daemon, uint32_t window_id, int *desktop_index);
 void collect_leaf_ids_walk(const Node *node, WindowIdList *list);
 void apply_effective_top_padding(Daemon *daemon);
+bool sync_created_window(Daemon *daemon, AXUIElementRef element);
 void update_screen_bounds(Daemon *daemon);
 void snapshot_init(FloatSnapshot *snapshot);
 void snapshot_free(FloatSnapshot *snapshot);

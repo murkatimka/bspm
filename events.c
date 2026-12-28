@@ -769,7 +769,9 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
 
     if (CFEqual(notification, kAXWindowCreatedNotification)) {
         flush_pending_desktop_switch(daemon);
-        (void)sync_windows(daemon, false);
+        if (element == NULL || !sync_created_window(daemon, element)) {
+            (void)sync_windows(daemon, false);
+        }
     } else if (CFEqual(notification, kAXWindowMiniaturizedNotification) ||
                CFEqual(notification,
                         kAXWindowDeminiaturizedNotification)) {

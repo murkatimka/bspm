@@ -1,4 +1,5 @@
 #include "ax.h"
+#include "skylight.h"
 
 #include <errno.h>
 #include <libproc.h>
@@ -834,6 +835,18 @@ static double abs_double(double value)
     return value < 0.0 ? -value : value;
 }
 
+static CgWindow *find_cg_window_by_id(CgWindow *candidates, size_t count,
+                                      pid_t pid, uint32_t window_id)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (!candidates[i].used && candidates[i].pid == pid &&
+            candidates[i].window_id == window_id) {
+            return &candidates[i];
+        }
+    }
+    return NULL;
+}
+
 static CgWindow *match_cg_window(CgWindow *candidates, size_t count,
                                  pid_t pid, CGRect frame)
 {
@@ -895,8 +908,21 @@ static CgWindow *match_cg_window(CgWindow *candidates, size_t count,
     return NULL;
 }
 
+bool ax_get_window_id(AXUIElementRef window, uint32_t *out_wid)
+{
+    return sl_ax_get_window_id(window, out_wid);
+}
+
 static bool copy_ax_frame(AXUIElementRef window, CGRect *out_frame)
 {
+    if (window == NULL || out_frame == NULL) {
+        return false;
+    }
+    uint32_t wid = 0;
+    if (sl_ax_get_window_id(window, &wid) &&
+        sl_get_window_bounds(wid, out_frame)) {
+        return true;
+    }
     CFTypeRef position_ref = NULL;
     CFTypeRef size_ref = NULL;
     CGPoint origin = {0.0, 0.0};
@@ -1121,6 +1147,12 @@ static bool ax_window_is_manageable(AXUIElementRef window, CGRect *out_frame)
     return true;
 }
 
+bool ax_window_is_manageable_element(AXUIElementRef window, CGRect *out_frame)
+{
+    CGRect local_frame = CGRectZero;
+    return ax_window_is_manageable(window, out_frame != NULL ? out_frame : &local_frame);
+}
+
 static bool ax_window_list_push(AxWindowList *list, uint32_t window_id,
                                 pid_t pid, AXUIElementRef element)
 {
@@ -1179,14 +1211,33 @@ static void collect_windows_for_pid(pid_t pid, CgWindow *candidates, size_t cand
         }
         ax_set_messaging_timeout(window);
 
+        uint32_t direct_wid = 0;
+        CgWindow *exact = NULL;
+        if (sl_ax_get_window_id(window, &direct_wid) && direct_wid != 0) {
+            exact = find_cg_window_by_id(candidates, candidate_count, pid,
+                                         direct_wid);
+            if (exact == NULL) {
+                continue;
+            }
+            if (exact->bounds.size.width < 350.0 ||
+                exact->bounds.size.height < 250.0) {
+                continue;
+            }
+        }
+
         CGRect frame;
         if (!ax_window_is_manageable(window, &frame)) {
             continue;
         }
 
-        CgWindow *match = match_cg_window(candidates, candidate_count, pid, frame);
-        if (match == NULL) {
-            continue;
+        CgWindow *match = exact;
+        if (match != NULL) {
+            match->used = true;
+        } else {
+            match = match_cg_window(candidates, candidate_count, pid, frame);
+            if (match == NULL) {
+                continue;
+            }
         }
         ax_window_list_push(list, match->window_id, pid, window);
     }
@@ -1390,20 +1441,32 @@ bool ax_move_resize(AXUIElementRef window, CGRect frame)
     CGSize cur_size = {0.0, 0.0};
     bool have_pos = false;
     bool have_size = false;
+    AXError pos_err = kAXErrorSuccess;
+    AXError size_err = kAXErrorSuccess;
 
-    AXError pos_err = ax_copy_attribute_pid(window, kAXPositionAttribute,
-                                            &position_ref, pid);
-    if (pos_err == kAXErrorSuccess &&
-        position_ref != NULL && CFGetTypeID(position_ref) == AXValueGetTypeID() &&
-        AXValueGetValue((AXValueRef)position_ref, kAXValueCGPointType, &cur_pos)) {
+    uint32_t sl_wid = 0;
+    CGRect sl_cur = CGRectZero;
+    if (sl_ax_get_window_id(window, &sl_wid) &&
+        sl_get_window_bounds(sl_wid, &sl_cur)) {
+        cur_pos = sl_cur.origin;
+        cur_size = sl_cur.size;
         have_pos = true;
-    }
-    AXError size_err = ax_copy_attribute_pid(window, kAXSizeAttribute,
-                                             &size_ref, pid);
-    if (size_err == kAXErrorSuccess &&
-        size_ref != NULL && CFGetTypeID(size_ref) == AXValueGetTypeID() &&
-        AXValueGetValue((AXValueRef)size_ref, kAXValueCGSizeType, &cur_size)) {
         have_size = true;
+    } else {
+        pos_err = ax_copy_attribute_pid(window, kAXPositionAttribute,
+                                        &position_ref, pid);
+        if (pos_err == kAXErrorSuccess &&
+            position_ref != NULL && CFGetTypeID(position_ref) == AXValueGetTypeID() &&
+            AXValueGetValue((AXValueRef)position_ref, kAXValueCGPointType, &cur_pos)) {
+            have_pos = true;
+        }
+        size_err = ax_copy_attribute_pid(window, kAXSizeAttribute,
+                                         &size_ref, pid);
+        if (size_err == kAXErrorSuccess &&
+            size_ref != NULL && CFGetTypeID(size_ref) == AXValueGetTypeID() &&
+            AXValueGetValue((AXValueRef)size_ref, kAXValueCGSizeType, &cur_size)) {
+            have_size = true;
+        }
     }
 
     bool need_move = !have_pos ||
@@ -1477,17 +1540,24 @@ bool ax_move_resize(AXUIElementRef window, CGRect frame)
             }
         }
         if (need_move && grows_any && position_value != NULL) {
-            CFTypeRef check_ref = NULL;
             CGPoint check_pos = {0.0, 0.0};
-            bool have_check =
-                ax_copy_attribute_pid(window, kAXPositionAttribute,
-                                      &check_ref, pid) == kAXErrorSuccess &&
-                check_ref != NULL &&
-                CFGetTypeID(check_ref) == AXValueGetTypeID() &&
-                AXValueGetValue((AXValueRef)check_ref, kAXValueCGPointType,
-                                &check_pos);
-            if (check_ref != NULL) {
-                CFRelease(check_ref);
+            bool have_check = false;
+            CGRect sl_after = CGRectZero;
+            if (sl_wid != 0 && sl_get_window_bounds(sl_wid, &sl_after)) {
+                check_pos = sl_after.origin;
+                have_check = true;
+            } else {
+                CFTypeRef check_ref = NULL;
+                have_check =
+                    ax_copy_attribute_pid(window, kAXPositionAttribute,
+                                          &check_ref, pid) == kAXErrorSuccess &&
+                    check_ref != NULL &&
+                    CFGetTypeID(check_ref) == AXValueGetTypeID() &&
+                    AXValueGetValue((AXValueRef)check_ref, kAXValueCGPointType,
+                                    &check_pos);
+                if (check_ref != NULL) {
+                    CFRelease(check_ref);
+                }
             }
             if (!have_check ||
                 fabs(check_pos.x - frame.origin.x) > 2.0 ||

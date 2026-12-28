@@ -178,6 +178,8 @@ typedef struct Daemon {
     CFRunLoopTimerRef retry_sync_timer;
     int retry_sync_attempts;
     bool retry_needed;
+    bool retry_layout_needed;
+    bool last_sync_changed;
     bool in_retry_sync;
     bool system_asleep;
     bool screen_locked;
@@ -323,6 +325,7 @@ bool schedule_pending_focus_desktop_timer(Daemon *daemon, uint32_t window_id,
 void record_window_destroyed(Daemon *daemon, pid_t pid);
 void cancel_retry_sync_timer(Daemon *daemon);
 void request_retry_sync(Daemon *daemon, double delay);
+void request_retry_layout(Daemon *daemon, double delay);
 void cancel_display_reconfig_timer(Daemon *daemon);
 void display_reconfig_callback(CGDirectDisplayID display,
                                CGDisplayChangeSummaryFlags flags,

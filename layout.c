@@ -590,10 +590,10 @@ static bool move_node_hidden(Daemon *daemon, Node *node)
             tracked->is_hidden = true;
         } else {
             tracked->is_hidden = false;
-            request_retry_sync(daemon, RETRY_SYNC_DELAY_SEC);
+            request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
         }
     } else if (!ok) {
-        request_retry_sync(daemon, RETRY_SYNC_DELAY_SEC);
+        request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
     }
     daemon->self_apply_guard_until =
         CFAbsoluteTimeGetCurrent() + SELF_APPLY_GUARD_SEC;
@@ -727,7 +727,7 @@ bool apply_desktop_frames(Daemon *daemon, int desktop_index, bool active)
     daemon->ignore_layout_events_until = now + LAYOUT_EVENT_COOLDOWN_SEC;
     daemon->self_apply_guard_until = now + SELF_APPLY_GUARD_SEC;
     if (!ok) {
-        request_retry_sync(daemon, RETRY_SYNC_DELAY_SEC);
+        request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
     }
     return ok;
 }
@@ -1216,11 +1216,13 @@ bool sync_windows(Daemon *daemon, bool initial)
         return false;
     }
     daemon->syncing = true;
+    daemon->last_sync_changed = false;
 
     uint32_t live_ids[MAX_LIVE_WINDOWS];
     size_t live_count = 0;
     bool live_ok = ax_collect_all_window_ids(live_ids, MAX_LIVE_WINDOWS, &live_count);
     bool need_retry = false;
+    bool need_layout_retry = false;
     double retry_delay = RETRY_SYNC_DELAY_SEC;
     if (live_ok && live_count >= MAX_LIVE_WINDOWS) {
         fprintf(stderr, "bspm: live window id list is full\n");
@@ -1730,6 +1732,7 @@ bool sync_windows(Daemon *daemon, bool initial)
             if (target_index != daemon->active_desktop) {
                 if (!move_node_hidden(daemon, leaf)) {
                     need_retry = true;
+                    need_layout_retry = true;
                 }
             } else {
                 last_added_id = window_id;
@@ -1760,11 +1763,17 @@ bool sync_windows(Daemon *daemon, bool initial)
         broadcast_status(daemon);
         state_save(daemon);
     }
+    daemon->last_sync_changed = changed;
     if (need_retry) {
-        request_retry_sync(daemon, retry_delay);
+        if (need_layout_retry) {
+            request_retry_layout(daemon, retry_delay);
+        } else {
+            request_retry_sync(daemon, retry_delay);
+        }
     } else if (!daemon->in_retry_sync &&
                daemon->retry_sync_timer == NULL) {
         daemon->retry_needed = false;
+        daemon->retry_layout_needed = false;
         daemon->retry_sync_attempts = 0;
     }
     return true;
@@ -1884,7 +1893,7 @@ bool sync_created_window(Daemon *daemon, AXUIElementRef element)
     desktop_set_focus(desktop, window_id);
     if (target_index != daemon->active_desktop) {
         if (!move_node_hidden(daemon, leaf)) {
-            request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+            request_retry_layout(daemon, FAST_RETRY_SYNC_DELAY_SEC);
         }
     } else {
         update_active_desktop(daemon);
@@ -1933,6 +1942,7 @@ void reconfigure_displays(Daemon *daemon)
     cancel_focus_guard_timers(daemon);
     daemon->retry_sync_attempts = 0;
     daemon->retry_needed = false;
+    daemon->retry_layout_needed = false;
     daemon->ffm_has_last_pos = false;
     update_screen_bounds(daemon);
     apply_effective_top_padding(daemon);
@@ -2098,7 +2108,7 @@ static bool repark_hidden_walk(Daemon *daemon, Node *node)
         return true;
     }
     if (node->ax_ref == NULL) {
-        request_retry_sync(daemon, RETRY_SYNC_DELAY_SEC);
+        request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
         return false;
     }
     AXUIElementRef ax_ref = (AXUIElementRef)node->ax_ref;
@@ -2139,7 +2149,7 @@ bool repark_hidden_windows(Daemon *daemon)
     }
     ax_batch_end();
     if (!ok) {
-        request_retry_sync(daemon, RETRY_SYNC_DELAY_SEC);
+        request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
     }
     return ok;
 }
@@ -2155,7 +2165,7 @@ bool repark_inactive_desktop_walk(Daemon *daemon, Node *node)
         return first_ok && second_ok;
     }
     if (node->ax_ref == NULL) {
-        request_retry_sync(daemon, RETRY_SYNC_DELAY_SEC);
+        request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
         return false;
     }
     AXUIElementRef ax_ref = (AXUIElementRef)node->ax_ref;

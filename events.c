@@ -250,8 +250,9 @@ void ws_on_wake(void *ctx)
     if (!daemon->screen_locked) {
         daemon->retry_sync_attempts = 0;
         daemon->retry_needed = false;
+        daemon->retry_layout_needed = false;
         schedule_display_reconfig(daemon);
-        request_retry_sync(daemon, 0.35);
+        request_retry_layout(daemon, 0.35);
     }
 }
 
@@ -276,8 +277,9 @@ void ws_on_screen_unlock(void *ctx)
     if (!daemon->system_asleep) {
         daemon->retry_sync_attempts = 0;
         daemon->retry_needed = false;
+        daemon->retry_layout_needed = false;
         schedule_display_reconfig(daemon);
-        request_retry_sync(daemon, 0.35);
+        request_retry_layout(daemon, 0.35);
     }
 }
 
@@ -891,16 +893,23 @@ void cancel_retry_sync_timer(Daemon *daemon)
     }
 }
 
-void request_retry_sync(Daemon *daemon, double delay)
+static void request_retry_internal(Daemon *daemon, double delay,
+                                   bool layout_needed)
 {
     if (daemon == NULL || daemon->shutting_down) {
         return;
     }
     if (daemon->retry_sync_attempts >= MAX_RETRY_SYNC_ATTEMPTS) {
         daemon->retry_needed = daemon->in_retry_sync;
+        if (layout_needed && daemon->in_retry_sync) {
+            daemon->retry_layout_needed = true;
+        }
         return;
     }
     daemon->retry_needed = true;
+    if (layout_needed) {
+        daemon->retry_layout_needed = true;
+    }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     CFAbsoluteTime fire_date = now + (delay > 0.0 ? delay : 0.0);
     if (daemon->retry_sync_timer != NULL &&
@@ -928,6 +937,16 @@ void request_retry_sync(Daemon *daemon, double delay)
     daemon->retry_sync_timer = timer;
 }
 
+void request_retry_sync(Daemon *daemon, double delay)
+{
+    request_retry_internal(daemon, delay, false);
+}
+
+void request_retry_layout(Daemon *daemon, double delay)
+{
+    request_retry_internal(daemon, delay, true);
+}
+
 static void retry_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
 {
     (void)timer;
@@ -943,42 +962,66 @@ static void retry_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
     }
     if (d->shutting_down) {
         d->retry_needed = false;
+        d->retry_layout_needed = false;
         return;
     }
     if (daemon_display_unavailable(d)) {
         d->retry_needed = false;
+        d->retry_layout_needed = false;
         return;
     }
     if (ax_pending_eui_restore_count() > 0) {
         (void)ax_flush_pending_eui_restores();
     }
+    bool run_layout = d->retry_layout_needed;
     d->retry_sync_attempts++;
     d->in_retry_sync = true;
     d->retry_needed = false;
+    d->retry_layout_needed = false;
 
-    (void)sync_windows(d, false);
-    bool ok = apply_desktop_frames(d, d->active_desktop, true);
-    for (int i = 0; i < DESKTOP_COUNT; i++) {
-        if (i == d->active_desktop) {
-            continue;
+    bool sync_ran = sync_windows(d, false);
+    bool ok = true;
+    if (!sync_ran) {
+        d->retry_needed = true;
+        if (run_layout) {
+            d->retry_layout_needed = true;
         }
-        if (!repark_inactive_desktop_walk(d,
-                                          d->desktops[i].tree.root)) {
-            ok = false;
+    } else if (run_layout) {
+        if (!d->last_sync_changed) {
+            ok = apply_desktop_frames(d, d->active_desktop, true);
+        }
+        for (int i = 0; i < DESKTOP_COUNT; i++) {
+            if (i == d->active_desktop) {
+                continue;
+            }
+            if (!repark_inactive_desktop_walk(d,
+                                              d->desktops[i].tree.root)) {
+                ok = false;
+            }
         }
     }
     d->in_retry_sync = false;
 
     if (d->retry_needed || !ok) {
         d->retry_needed = true;
+        if (!ok) {
+            d->retry_layout_needed = true;
+        }
         if (d->retry_sync_attempts < MAX_RETRY_SYNC_ATTEMPTS) {
-            request_retry_sync(d, retry_backoff_delay(d->retry_sync_attempts));
+            double delay = retry_backoff_delay(d->retry_sync_attempts);
+            if (d->retry_layout_needed) {
+                request_retry_layout(d, delay);
+            } else {
+                request_retry_sync(d, delay);
+            }
         } else {
             d->retry_needed = false;
+            d->retry_layout_needed = false;
             cancel_retry_sync_timer(d);
         }
     } else {
         d->retry_needed = false;
+        d->retry_layout_needed = false;
         d->retry_sync_attempts = 0;
         cancel_retry_sync_timer(d);
     }

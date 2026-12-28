@@ -1302,7 +1302,7 @@ static void collect_windows_for_pid(pid_t pid, CgWindow *candidates, size_t cand
     }
 
     CFTypeRef windows_ref = NULL;
-    if (ax_copy_attribute(app, kAXWindowsAttribute, &windows_ref) != kAXErrorSuccess ||
+    if (ax_copy_attribute_pid(app, kAXWindowsAttribute, &windows_ref, pid) != kAXErrorSuccess ||
         windows_ref == NULL || CFGetTypeID(windows_ref) != CFArrayGetTypeID()) {
         if (windows_ref != NULL) {
             CFRelease(windows_ref);
@@ -1449,6 +1449,7 @@ bool ax_list_windows(AxWindowList *list)
         return false;
     }
 
+    pid_t self_pid = getpid();
     CgWindow *candidates = NULL;
     size_t candidate_count = 0;
     size_t capacity = 0;
@@ -1474,7 +1475,8 @@ bool ax_list_windows(AxWindowList *list)
 
         int64_t pid_value = 0;
         if (!dict_get_int64(info, kCGWindowOwnerPID, &pid_value) ||
-            pid_value <= 0 || pid_value > INT32_MAX) {
+            pid_value <= 0 || pid_value > INT32_MAX ||
+            (pid_t)pid_value == self_pid) {
             continue;
         }
 
@@ -1492,7 +1494,7 @@ bool ax_list_windows(AxWindowList *list)
         if (!CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)bounds_ref, &bounds)) {
             continue;
         }
-        if (!(bounds.size.width > 0.0) || !(bounds.size.height > 0.0)) {
+        if (bounds.size.width < 350.0 || bounds.size.height < 250.0) {
             continue;
         }
 

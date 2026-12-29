@@ -208,6 +208,8 @@ typedef struct Daemon {
 
     CFSocketRef server_socket;
     CFRunLoopSourceRef server_source;
+    bool socket_bound;
+    int lock_fd;
     CFRunLoopTimerRef scan_timer;
     CFSocketRef signal_socket;
     CFRunLoopSourceRef signal_source;
@@ -349,7 +351,12 @@ bool setup_scan_timer(Daemon *daemon);
 void cleanup_scan_timer(Daemon *daemon);
 
 /* ipc.c */
-bool setup_socket_server(Daemon *daemon);
+typedef enum {
+    IPC_SERVER_OK = 0,
+    IPC_SERVER_ALREADY_RUNNING,
+    IPC_SERVER_ERROR
+} IpcServerResult;
+IpcServerResult setup_socket_server(Daemon *daemon);
 void ipc_cleanup_server(Daemon *daemon);
 const char *ipc_socket_path(void);
 void set_cloexec(int fd);

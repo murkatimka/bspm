@@ -2,14 +2,75 @@
 #include <CoreGraphics/CoreGraphics.h>
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sysexits.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "ax.h"
 #include "tree.h"
 #include "workspace.h"
 #include "bspm_internal.h"
+
+static int acquire_instance_lock(Daemon *daemon)
+{
+    char dir[PATH_MAX];
+    if (!resolve_bspm_dir(dir, sizeof(dir), true)) {
+        fputs("bspm: failed to resolve lock directory\n", stderr);
+        return 1;
+    }
+    char lock_path[PATH_MAX];
+    int n = snprintf(lock_path, sizeof(lock_path), "%s/bspm.lock", dir);
+    if (n <= 0 || (size_t)n >= sizeof(lock_path)) {
+        fputs("bspm: lock file path is too long\n", stderr);
+        return 1;
+    }
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        fprintf(stderr, "bspm: failed to open lock file %s: %s\n",
+                lock_path, strerror(errno));
+        return 1;
+    }
+    if (fchmod(fd, 0600) != 0) {
+        fprintf(stderr, "bspm: failed to set lock file permissions: %s\n",
+                strerror(errno));
+        close(fd);
+        return 1;
+    }
+    set_cloexec(fd);
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "bspm: failed to inspect lock file: %s\n",
+                strerror(errno));
+        close(fd);
+        return 1;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        fputs("bspm: lock file is not a regular file owned by the current user\n",
+              stderr);
+        close(fd);
+        return 1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
+        if (err == EWOULDBLOCK || err == EAGAIN) {
+            fputs("bspm: another instance is already running\n", stderr);
+            close(fd);
+            return EX_TEMPFAIL;
+        }
+        fprintf(stderr, "bspm: failed to lock %s: %s\n",
+                lock_path, strerror(err));
+        close(fd);
+        return 1;
+    }
+    daemon->lock_fd = fd;
+    return 0;
+}
 
 static void cleanup_daemon(Daemon *daemon)
 {
@@ -57,17 +118,32 @@ static void cleanup_daemon(Daemon *daemon)
     for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
         scratchpad_clear_slot(daemon, s);
     }
+    if (daemon->lock_fd >= 0) {
+        close(daemon->lock_fd);
+        daemon->lock_fd = -1;
+    }
 }
 
 int main(void)
 {
+    Daemon daemon;
+    memset(&daemon, 0, sizeof(daemon));
+    daemon.lock_fd = -1;
+    daemon.socket_bound = false;
+    int lock_status = acquire_instance_lock(&daemon);
+    if (lock_status != 0) {
+        return lock_status;
+    }
+
     signal(SIGPIPE, SIG_IGN);
     if (!ax_check_permissions()) {
+        if (daemon.lock_fd >= 0) {
+            close(daemon.lock_fd);
+            daemon.lock_fd = -1;
+        }
         return 1;
     }
 
-    Daemon daemon;
-    memset(&daemon, 0, sizeof(daemon));
     daemon.active_desktop = 0;
     daemon.last_desktop = -1;
     daemon.applied_desktop = 0;
@@ -120,7 +196,13 @@ int main(void)
         cleanup_daemon(&daemon);
         return 1;
     }
-    if (!setup_socket_server(&daemon)) {
+    IpcServerResult socket_result = setup_socket_server(&daemon);
+    if (socket_result != IPC_SERVER_OK) {
+        if (socket_result == IPC_SERVER_ALREADY_RUNNING) {
+            fputs("bspm: another instance is already running\n", stderr);
+            cleanup_daemon(&daemon);
+            return EX_TEMPFAIL;
+        }
         const char *socket_path = ipc_socket_path();
         fprintf(stderr, "bspm: failed to create socket %s: %s\n", socket_path[0] != '\0' ? socket_path : "bspm.socket", strerror(errno));
         cleanup_daemon(&daemon);

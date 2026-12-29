@@ -115,19 +115,66 @@ static void unlink_owned_socket_path(const char *path)
     }
 }
 
-static bool remove_existing_socket(const char *path)
+static IpcServerResult probe_existing_socket(const char *path)
+{
+    size_t path_len = strlen(path);
+    if (path_len == 0 ||
+        path_len >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        return IPC_SERVER_ERROR;
+    }
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof(address));
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path, path, path_len + 1);
+    address.sun_len = (uint8_t)SUN_LEN(&address);
+
+    int probe_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (probe_fd < 0) {
+        return IPC_SERVER_ERROR;
+    }
+    set_cloexec(probe_fd);
+    int flags = fcntl(probe_fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(probe_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(probe_fd);
+        return IPC_SERVER_ERROR;
+    }
+    int rc = connect(probe_fd, (struct sockaddr *)&address,
+                     (socklen_t)SUN_LEN(&address));
+    if (rc == 0) {
+        close(probe_fd);
+        return IPC_SERVER_ALREADY_RUNNING;
+    }
+    int err = errno;
+    close(probe_fd);
+    if (err == EINPROGRESS || err == EAGAIN) {
+        return IPC_SERVER_ALREADY_RUNNING;
+    }
+    if (err == ECONNREFUSED || err == ENOENT) {
+        return IPC_SERVER_OK;
+    }
+    return IPC_SERVER_ERROR;
+}
+
+static IpcServerResult remove_existing_socket(const char *path)
 {
     struct stat st;
     if (lstat(path, &st) != 0) {
-        return errno == ENOENT;
+        return errno == ENOENT ? IPC_SERVER_OK : IPC_SERVER_ERROR;
     }
     if (!S_ISSOCK(st.st_mode) || st.st_uid != getuid()) {
-        return false;
+        return IPC_SERVER_ERROR;
+    }
+    IpcServerResult probe = probe_existing_socket(path);
+    if (probe == IPC_SERVER_ALREADY_RUNNING) {
+        return IPC_SERVER_ALREADY_RUNNING;
+    }
+    if (probe != IPC_SERVER_OK) {
+        return IPC_SERVER_ERROR;
     }
     if (unlink(path) != 0) {
-        return errno == ENOENT;
+        return errno == ENOENT ? IPC_SERVER_OK : IPC_SERVER_ERROR;
     }
-    return true;
+    return IPC_SERVER_OK;
 }
 
 const char *ipc_socket_path(void)
@@ -1640,17 +1687,19 @@ static void socket_accept_callback(CFSocketRef socket_ref, CFSocketCallBackType 
     close(client_fd);
 }
 
-bool setup_socket_server(Daemon *daemon)
+IpcServerResult setup_socket_server(Daemon *daemon)
 {
+    daemon->socket_bound = false;
     if (!resolve_socket_path(g_socket_path, sizeof(g_socket_path), true)) {
         fprintf(stderr,
                 "bspm: socket path is unset or exceeds %zu bytes (set BSPM_SOCKET)\n",
                 sizeof(g_socket_path) - 1);
-        return false;
+        return IPC_SERVER_ERROR;
     }
-    if (!remove_existing_socket(g_socket_path)) {
+    IpcServerResult existing = remove_existing_socket(g_socket_path);
+    if (existing != IPC_SERVER_OK) {
         g_socket_path[0] = '\0';
-        return false;
+        return existing;
     }
 
     CFSocketContext context = {0, daemon, NULL, NULL, NULL};
@@ -1659,7 +1708,7 @@ bool setup_socket_server(Daemon *daemon)
                                             socket_accept_callback, &context);
     if (socket_ref == NULL) {
         g_socket_path[0] = '\0';
-        return false;
+        return IPC_SERVER_ERROR;
     }
     set_cloexec(CFSocketGetNative(socket_ref));
 
@@ -1676,7 +1725,7 @@ bool setup_socket_server(Daemon *daemon)
         CFSocketInvalidate(socket_ref);
         CFRelease(socket_ref);
         g_socket_path[0] = '\0';
-        return false;
+        return IPC_SERVER_ERROR;
     }
 
     mode_t old_umask = umask(0077);
@@ -1688,7 +1737,7 @@ bool setup_socket_server(Daemon *daemon)
         CFRelease(socket_ref);
         unlink_owned_socket_path(g_socket_path);
         g_socket_path[0] = '\0';
-        return false;
+        return IPC_SERVER_ERROR;
     }
     struct stat socket_st;
     if (lstat(g_socket_path, &socket_st) != 0 ||
@@ -1698,7 +1747,7 @@ bool setup_socket_server(Daemon *daemon)
         CFRelease(socket_ref);
         unlink_owned_socket_path(g_socket_path);
         g_socket_path[0] = '\0';
-        return false;
+        return IPC_SERVER_ERROR;
     }
     if (chmod(g_socket_path, 0600) != 0 ||
         lstat(g_socket_path, &socket_st) != 0 ||
@@ -1709,7 +1758,7 @@ bool setup_socket_server(Daemon *daemon)
         CFRelease(socket_ref);
         unlink_owned_socket_path(g_socket_path);
         g_socket_path[0] = '\0';
-        return false;
+        return IPC_SERVER_ERROR;
     }
     set_cloexec(CFSocketGetNative(socket_ref));
 
@@ -1719,12 +1768,13 @@ bool setup_socket_server(Daemon *daemon)
         CFRelease(socket_ref);
         unlink_owned_socket_path(g_socket_path);
         g_socket_path[0] = '\0';
-        return false;
+        return IPC_SERVER_ERROR;
     }
     CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
     daemon->server_socket = socket_ref;
     daemon->server_source = source;
-    return true;
+    daemon->socket_bound = true;
+    return IPC_SERVER_OK;
 }
 
 void ipc_cleanup_server(Daemon *daemon)
@@ -1746,7 +1796,10 @@ void ipc_cleanup_server(Daemon *daemon)
         daemon->server_socket = NULL;
     }
     if (g_socket_path[0] != '\0') {
-        unlink_owned_socket_path(g_socket_path);
+        if (daemon->socket_bound && daemon->lock_fd >= 0) {
+            unlink_owned_socket_path(g_socket_path);
+        }
         g_socket_path[0] = '\0';
     }
+    daemon->socket_bound = false;
 }

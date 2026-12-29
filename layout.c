@@ -519,18 +519,18 @@ static bool node_park_point(Daemon *daemon, Node *node,
         daemon->park_cfg.corner == AX_PARK_OUTER_LEFT) {
         TrackedWindow *tracked = tracked_get(daemon, node->window_id);
         if (tracked != NULL && tracked->has_saved_frame &&
-            tracked->saved_frame.width > 0.0) {
+            tracked->saved_frame.width > 1.0) {
             win_w = tracked->saved_frame.width;
-        } else if (node->rect.width > 0.0) {
+        } else if (node->rect.width > 1.0) {
             win_w = node->rect.width;
-        } else if (node->ax_ref != NULL) {
-            double x = 0.0;
-            double y = 0.0;
-            double w = 0.0;
-            double h = 0.0;
-            if (ax_get_window_frame((AXUIElementRef)node->ax_ref,
-                                    &x, &y, &w, &h)) {
-                win_w = w;
+        }
+        if (win_w <= 1.0 && node->ax_ref != NULL) {
+            double live_w = 0.0;
+            double live_h = 0.0;
+            if (ax_get_window_size_live((AXUIElementRef)node->ax_ref,
+                                        &live_w, &live_h) &&
+                live_w > 1.0) {
+                win_w = live_w;
             }
         }
     }
@@ -555,7 +555,8 @@ static bool move_node_hidden(Daemon *daemon, Node *node)
         double w = 0.0;
         double h = 0.0;
         if (ax_get_window_frame((AXUIElementRef)node->ax_ref, &x, &y, &w, &h) &&
-            !ax_is_point_in_park_zone(&daemon->park_cfg, x, y, 8.0)) {
+            !ax_is_frame_offscreen(&daemon->park_cfg, x, y, w, h,
+                                   AX_PARK_SLIVER_PX)) {
             saved.x = x;
             saved.y = y;
             saved.width = w;
@@ -577,6 +578,10 @@ static bool move_node_hidden(Daemon *daemon, Node *node)
         daemon->is_applying_layout = true;
         ok = ax_move_only((AXUIElementRef)node->ax_ref, px, py);
         daemon->is_applying_layout = previous;
+        if (ok) {
+            ax_park_observe_move(&daemon->park_cfg,
+                                 (AXUIElementRef)node->ax_ref, px, py);
+        }
     }
 
     if (tracked != NULL) {
@@ -1129,7 +1134,8 @@ void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
             found->ax_ref != NULL &&
             ax_get_window_frame((AXUIElementRef)found->ax_ref,
                                 &wx, &wy, &ww, &wh) &&
-            ax_is_point_in_park_zone(&daemon->park_cfg, wx, wy, 8.0);
+            ax_is_frame_offscreen(&daemon->park_cfg, wx, wy, ww, wh,
+                                  AX_PARK_SLIVER_PX);
         if (in_park_zone) {
             if (guard_active) {
                 cancel_pending_focus_desktop_timer(daemon);
@@ -1662,8 +1668,8 @@ bool sync_windows(Daemon *daemon, bool initial)
                     double rh = 0.0;
                     if (ax_get_window_frame(list.windows[i].element,
                                             &rx, &ry, &rw, &rh) &&
-                        ax_is_point_in_park_zone(&daemon->park_cfg,
-                                                 rx, ry, 8.0)) {
+                        ax_is_frame_offscreen(&daemon->park_cfg, rx, ry,
+                                              rw, rh, AX_PARK_SLIVER_PX)) {
                         target_index = daemon->active_desktop;
                         if (target_index < 0 ||
                             target_index >= DESKTOP_COUNT) {
@@ -1966,6 +1972,7 @@ void reconfigure_displays(Daemon *daemon)
     cancel_move_timer(daemon);
     cancel_retry_sync_timer(daemon);
     cancel_focus_guard_timers(daemon);
+    ax_invalidate_park_cache();
     daemon->retry_sync_attempts = 0;
     daemon->retry_needed = false;
     daemon->retry_layout_needed = false;
@@ -2145,8 +2152,13 @@ static bool repark_hidden_walk(Daemon *daemon, Node *node)
     double wy = 0.0;
     double ww = 0.0;
     double wh = 0.0;
+    double tx = 0.0;
+    double ty = 0.0;
+    (void)node_park_point(daemon, node, &tx, &ty);
     if (ax_get_window_frame(ax_ref, &wx, &wy, &ww, &wh) &&
-        ax_is_point_in_park_zone(&daemon->park_cfg, wx, wy, 8.0)) {
+        ax_is_frame_offscreen(&daemon->park_cfg, wx, wy, ww, wh,
+                              AX_PARK_SLIVER_PX) &&
+        fabs(wx - tx) <= 8.0 && fabs(wy - ty) <= 8.0) {
         node->hidden = true;
         if (tracked != NULL) {
             tracked->is_hidden = true;
@@ -2202,8 +2214,13 @@ bool repark_inactive_desktop_walk(Daemon *daemon, Node *node)
     double wy = 0.0;
     double ww = 0.0;
     double wh = 0.0;
+    double tx = 0.0;
+    double ty = 0.0;
+    (void)node_park_point(daemon, node, &tx, &ty);
     if (ax_get_window_frame(ax_ref, &wx, &wy, &ww, &wh) &&
-        ax_is_point_in_park_zone(&daemon->park_cfg, wx, wy, 8.0)) {
+        ax_is_frame_offscreen(&daemon->park_cfg, wx, wy, ww, wh,
+                              AX_PARK_SLIVER_PX) &&
+        fabs(wx - tx) <= 8.0 && fabs(wy - ty) <= 8.0) {
         node->hidden = true;
         TrackedWindow *tracked = tracked_get(daemon, node->window_id);
         if (tracked != NULL) {

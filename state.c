@@ -492,11 +492,13 @@ void state_load(Daemon *d)
             AxParkCorner corner;
             if (parse_park_corner_arg(line + 12, &corner)) {
                 d->park_cfg.corner = corner;
+                ax_invalidate_park_cache();
             }
         } else if (strncmp(line, "park_display ", 13) == 0) {
             int display = 0;
             if (parse_park_display_arg(line + 13, &display)) {
                 d->park_cfg.display_index = display;
+                ax_invalidate_park_cache();
             }
         } else if (strncmp(line, "top_padding ", 12) == 0) {
             double pad = 0.0;

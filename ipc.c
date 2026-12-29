@@ -776,6 +776,7 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
             if (corner != daemon->park_cfg.corner) {
                 flush_pending_desktop_switch(daemon);
                 daemon->park_cfg.corner = corner;
+                ax_invalidate_park_cache();
                 repark_hidden_windows(daemon);
             }
             state_save(daemon);
@@ -800,6 +801,7 @@ static void handle_command(Daemon *daemon, char *line, char *response, size_t re
             if (display != daemon->park_cfg.display_index) {
                 flush_pending_desktop_switch(daemon);
                 daemon->park_cfg.display_index = display;
+                ax_invalidate_park_cache();
                 repark_hidden_windows(daemon);
             }
             state_save(daemon);

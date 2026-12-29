@@ -114,6 +114,11 @@ typedef struct {
     int display_index; /* 0 = main display; 1..N = active display index. */
 } AxParkConfig;
 
+#define AX_PARK_SLIVER_PX 8.0
+
+/* Invalidate the cached display snapshot, parked geometry and clamp result. */
+void ax_invalidate_park_cache(void);
+
 /* Compute a parking point for a window of width win_w. */
 bool ax_get_park_point(const AxParkConfig *cfg, double win_w,
                        double *out_x, double *out_y);
@@ -121,6 +126,17 @@ bool ax_get_park_point(const AxParkConfig *cfg, double win_w,
 /* Test whether a point lies inside the configured parking zone. */
 bool ax_is_point_in_park_zone(const AxParkConfig *cfg, double x, double y,
                               double tolerance);
+
+/* Test whether a full window frame is off-screen across every active display. */
+bool ax_is_frame_offscreen(const AxParkConfig *cfg, double x, double y,
+                           double w, double h, double sliver_px);
+
+/*
+ * Observe the result of a park move once per topology generation, recording
+ * any WindowServer-clamped position in the park cache.
+ */
+void ax_park_observe_move(const AxParkConfig *cfg, AXUIElementRef window,
+                          double requested_x, double requested_y);
 
 /*
  * Activate the window's process via kAXFrontmostAttribute, mark the window as

@@ -5,9 +5,9 @@ FRAMEWORKS := -framework ApplicationServices -framework CoreFoundation -framewor
 BAR_FRAMEWORKS := -framework AppKit
 CODESIGN_IDENTITY ?= bspm-codesign
 
-BSPM_SRCS := bspm.c tracked.c scratchpad.c state.c ipc.c events.c layout.c
+BSPM_SRCS := bspm.c tracked.c scratchpad.c state.c ipc.c events.c layout.c park_geom.c
 BSPM_OBJS := $(BSPM_SRCS:.c=.o)
-BSPM_HDRS := bspm_internal.h tree.h ax.h workspace.h
+BSPM_HDRS := bspm_internal.h tree.h ax.h workspace.h park_geom.h
 
 .PHONY: all test clean
 
@@ -33,7 +33,7 @@ $(BSPM_OBJS): %.o: %.c $(BSPM_HDRS)
 workspace.o: workspace.m workspace.h
 	$(CC) $(OBJCFLAGS) -c workspace.m -o $@
 
-ax.o: ax.c ax.h skylight.h workspace.h
+ax.o: ax.c ax.h skylight.h workspace.h park_geom.h
 	$(CC) $(CFLAGS) -c ax.c -o $@
 
 skylight.o: skylight.c skylight.h
@@ -48,8 +48,12 @@ tree.o: tree.c tree.h
 test_tree: test_tree.c tree.c tree.h
 	$(CC) $(CFLAGS) test_tree.c tree.c -o $@
 
-test: test_tree
+test_park_geom: test_park_geom.c park_geom.c park_geom.h
+	$(CC) $(CFLAGS) test_park_geom.c park_geom.c -o $@
+
+test: test_tree test_park_geom
 	./test_tree
+	./test_park_geom
 
 clean:
-	rm -f bspm bspc bspm-bar test_tree *.o
+	rm -f bspm bspc bspm-bar test_tree test_park_geom *.o

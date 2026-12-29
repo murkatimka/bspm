@@ -120,14 +120,27 @@ bool scratchpad_park_slot(Daemon *daemon, int slot)
     if (sp->visible) {
         double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
         if (ax_get_window_frame(sp->ax_ref, &x, &y, &w, &h) &&
-            !ax_is_point_in_park_zone(&daemon->park_cfg, x, y, 8.0) &&
+            !ax_is_frame_offscreen(&daemon->park_cfg, x, y, w, h,
+                                   AX_PARK_SLIVER_PX) &&
             w >= 200.0 && h >= 150.0) {
             sp->frame = (TreeRect){x, y, w, h};
             sp->has_frame = true;
         }
     }
 
-    double win_w = sp->has_frame ? sp->frame.width : 0.0;
+    double win_w = 0.0;
+    if (daemon->park_cfg.corner == AX_PARK_BOTTOM_LEFT ||
+        daemon->park_cfg.corner == AX_PARK_OUTER_LEFT) {
+        if (sp->has_frame && sp->frame.width > 1.0) {
+            win_w = sp->frame.width;
+        } else {
+            double live_w = 0.0;
+            double live_h = 0.0;
+            if (ax_get_window_size_live(sp->ax_ref, &live_w, &live_h)) {
+                win_w = live_w;
+            }
+        }
+    }
     double px = 0.0;
     double py = 0.0;
     (void)ax_get_park_point(&daemon->park_cfg, win_w, &px, &py);
@@ -138,6 +151,9 @@ bool scratchpad_park_slot(Daemon *daemon, int slot)
         daemon->is_applying_layout = true;
         ok = ax_move_only(sp->ax_ref, px, py);
         daemon->is_applying_layout = previous;
+        if (ok) {
+            ax_park_observe_move(&daemon->park_cfg, sp->ax_ref, px, py);
+        }
     }
     sp->visible = false;
     TrackedWindow *tracked = tracked_get(daemon, sp->window_id);
@@ -259,7 +275,8 @@ bool scratchpad_mark_focused(Daemon *daemon, int slot)
     bool has_saved = false;
     double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
     if (ax_get_window_frame(ax_ref, &x, &y, &w, &h) &&
-        !ax_is_point_in_park_zone(&daemon->park_cfg, x, y, 8.0) &&
+        !ax_is_frame_offscreen(&daemon->park_cfg, x, y, w, h,
+                               AX_PARK_SLIVER_PX) &&
         w >= 200.0 && h >= 150.0) {
         saved = (TreeRect){x, y, w, h};
         has_saved = true;
@@ -324,6 +341,7 @@ void scratchpad_on_display_reconfig(Daemon *daemon)
     if (daemon == NULL) {
         return;
     }
+    ax_invalidate_park_cache();
     for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
         ScratchpadSlot *sp = &daemon->scratchpads[s];
         if (sp->window_id == 0 || sp->ax_ref == NULL) {

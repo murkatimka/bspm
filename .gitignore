@@ -2,6 +2,7 @@
 /bspc
 /bspm-bar
 /test_tree
+/test_park_geom
 *.o
 *.dSYM/
 .DS_Store

@@ -1,4 +1,5 @@
 #include "ax.h"
+#include "park_geom.h"
 #include "skylight.h"
 #include "workspace.h"
 #include <stdint.h>
@@ -1929,53 +1930,72 @@ static AxParkConfig ax_effective_park_config(const AxParkConfig *cfg)
     return effective;
 }
 
-static bool ax_park_display_bounds(const AxParkConfig *cfg, CGRect *out_bounds)
+static ParkGeomCache g_park_cache;
+
+static ParkGeomCorner ax_park_geom_corner(AxParkCorner corner)
 {
-    if (out_bounds == NULL) {
-        return false;
+    switch (corner) {
+    case AX_PARK_BOTTOM_LEFT:
+        return PARK_GEOM_BOTTOM_LEFT;
+    case AX_PARK_OUTER_RIGHT:
+        return PARK_GEOM_OUTER_RIGHT;
+    case AX_PARK_OUTER_LEFT:
+        return PARK_GEOM_OUTER_LEFT;
+    case AX_PARK_BOTTOM_RIGHT:
+    default:
+        return PARK_GEOM_BOTTOM_RIGHT;
     }
+}
+
+static ParkRect ax_park_rect_from_cg(CGRect rect)
+{
+    ParkRect out = {
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    };
+    return out;
+}
+
+void ax_invalidate_park_cache(void)
+{
+    park_geom_cache_invalidate(&g_park_cache);
+}
+
+static bool ax_ensure_park_cache(const AxParkConfig *cfg)
+{
     AxParkConfig effective = ax_effective_park_config(cfg);
-    if (effective.corner == AX_PARK_OUTER_RIGHT ||
-        effective.corner == AX_PARK_OUTER_LEFT) {
-        CGDirectDisplayID displays[AX_PARK_DISPLAY_MAX];
-        uint32_t count = 0;
-        if (CGGetActiveDisplayList(AX_PARK_DISPLAY_MAX, displays, &count) ==
-                kCGErrorSuccess &&
-            count > 0) {
-            CGRect chosen_bounds = CGDisplayBounds(displays[0]);
-            for (uint32_t i = 1; i < count; i++) {
-                CGRect candidate = CGDisplayBounds(displays[i]);
-                if (effective.corner == AX_PARK_OUTER_RIGHT) {
-                    if (candidate.origin.x + candidate.size.width >
-                        chosen_bounds.origin.x + chosen_bounds.size.width) {
-                        chosen_bounds = candidate;
-                    }
-                } else if (candidate.origin.x < chosen_bounds.origin.x) {
-                    chosen_bounds = candidate;
-                }
-            }
-            *out_bounds = chosen_bounds;
-            return true;
-        }
-        *out_bounds = CGDisplayBounds(CGMainDisplayID());
+    ParkGeomCorner corner = ax_park_geom_corner(effective.corner);
+    if (park_geom_cache_matches(&g_park_cache, corner,
+                                effective.display_index)) {
         return true;
     }
-
-    if (effective.display_index >= 1) {
-        CGDirectDisplayID displays[AX_PARK_DISPLAY_MAX];
-        uint32_t count = 0;
-        if (CGGetActiveDisplayList(AX_PARK_DISPLAY_MAX, displays, &count) ==
-                kCGErrorSuccess &&
-            (uint32_t)(effective.display_index - 1) < count) {
-            *out_bounds = CGDisplayBounds(displays[effective.display_index - 1]);
-            return true;
-        }
-        *out_bounds = CGDisplayBounds(CGMainDisplayID());
-        return true;
+    if (g_park_cache.valid) {
+        park_geom_cache_invalidate(&g_park_cache);
     }
 
-    *out_bounds = CGDisplayBounds(CGMainDisplayID());
-    return true;
+    CGDirectDisplayID display_ids[AX_PARK_DISPLAY_MAX];
+    uint32_t count = 0;
+    ParkRect rects[PARK_GEOM_MAX_DISPLAYS];
+    size_t rect_count = 0;
+    if (CGGetActiveDisplayList(AX_PARK_DISPLAY_MAX, display_ids, &count) ==
+        kCGErrorSuccess) {
+        if (count > AX_PARK_DISPLAY_MAX) {
+            count = AX_PARK_DISPLAY_MAX;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            rects[rect_count++] =
+                ax_park_rect_from_cg(CGDisplayBounds(display_ids[i]));
+        }
+    }
+
+    ParkRect main_bounds =
+        ax_park_rect_from_cg(CGDisplayBounds(CGMainDisplayID()));
+    return park_geom_cache_update(&g_park_cache, corner,
+                                  effective.display_index, main_bounds,
+                                  rects, rect_count,
+                                  PARK_GEOM_DEFAULT_EPSILON);
 }
 
 bool ax_get_park_point(const AxParkConfig *cfg, double win_w,
@@ -1984,40 +2004,47 @@ bool ax_get_park_point(const AxParkConfig *cfg, double win_w,
     if (out_x == NULL || out_y == NULL) {
         return false;
     }
-    CGRect bounds;
-    if (!ax_park_display_bounds(cfg, &bounds)) {
+    if (!ax_ensure_park_cache(cfg)) {
         return false;
     }
-    AxParkConfig effective = ax_effective_park_config(cfg);
-    bool right = effective.corner == AX_PARK_BOTTOM_RIGHT ||
-                 effective.corner == AX_PARK_OUTER_RIGHT;
-    if (right) {
-        *out_x = bounds.origin.x + bounds.size.width - 1.0;
-        *out_y = bounds.origin.y + bounds.size.height - 1.0;
-    } else {
-        *out_x = bounds.origin.x -
-                 (win_w > 1.0 ? win_w - 1.0 : 0.0);
-        *out_y = bounds.origin.y + bounds.size.height - 1.0;
-    }
-    return true;
+    return park_geom_cache_get_point(&g_park_cache, win_w, out_x, out_y);
 }
 
 bool ax_is_point_in_park_zone(const AxParkConfig *cfg, double x, double y,
                               double tolerance)
 {
-    CGRect bounds;
-    if (!ax_park_display_bounds(cfg, &bounds)) {
+    if (!ax_ensure_park_cache(cfg)) {
         return false;
     }
-    AxParkConfig effective = ax_effective_park_config(cfg);
-    double py = bounds.origin.y + bounds.size.height - 1.0;
-    bool right = effective.corner == AX_PARK_BOTTOM_RIGHT ||
-                 effective.corner == AX_PARK_OUTER_RIGHT;
-    if (right) {
-        double px = bounds.origin.x + bounds.size.width - 1.0;
-        return fabs(x - px) <= tolerance && fabs(y - py) <= tolerance;
+    return park_geom_is_point_in_zone(g_park_cache.resolved_corner,
+                                      g_park_cache.bounds, x, y, tolerance);
+}
+
+bool ax_is_frame_offscreen(const AxParkConfig *cfg, double x, double y,
+                           double w, double h, double sliver_px)
+{
+    if (!ax_ensure_park_cache(cfg)) {
+        return false;
     }
-    return x <= bounds.origin.x + tolerance && fabs(y - py) <= tolerance;
+    ParkRect frame = {x, y, w, h};
+    return park_geom_is_frame_offscreen(&frame, g_park_cache.displays,
+                                        g_park_cache.display_count, sliver_px);
+}
+
+void ax_park_observe_move(const AxParkConfig *cfg, AXUIElementRef window,
+                          double requested_x, double requested_y)
+{
+    if (window == NULL || !ax_ensure_park_cache(cfg) ||
+        g_park_cache.observe_attempted) {
+        return;
+    }
+    double x = 0.0;
+    double y = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+    bool frame_valid = ax_get_window_frame(window, &x, &y, &w, &h);
+    park_geom_cache_observe(&g_park_cache, requested_x, requested_y,
+                            frame_valid, x, y, 2.0);
 }
 
 bool ax_focus(AXUIElementRef window)

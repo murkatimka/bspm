@@ -612,19 +612,9 @@ void focus_window(Daemon *daemon, AXUIElementRef element)
     daemon->ignore_layout_events_until = CFAbsoluteTimeGetCurrent() + LAYOUT_EVENT_COOLDOWN_SEC;
 }
 
-static bool apply_visible_walk(Daemon *daemon, Node *node,
+static bool apply_visible_leaf(Daemon *daemon, Node *node,
                                uint32_t fs_window_id, TreeRect fs_rect)
 {
-    if (node == NULL) {
-        return true;
-    }
-    if (!node_is_leaf(node)) {
-        bool first_ok = apply_visible_walk(daemon, node->first_child,
-                                           fs_window_id, fs_rect);
-        bool second_ok = apply_visible_walk(daemon, node->second_child,
-                                            fs_window_id, fs_rect);
-        return first_ok && second_ok;
-    }
     node->hidden = false;
     TrackedWindow *tracked = tracked_get(daemon, node->window_id);
     if (fs_window_id != 0 && node->window_id == fs_window_id) {
@@ -684,6 +674,28 @@ static bool apply_visible_walk(Daemon *daemon, Node *node,
                           CGRectMake(r.x, r.y, r.width, r.height));
 }
 
+static bool apply_visible_walk(Daemon *daemon, Node *node,
+                               uint32_t fs_window_id, TreeRect fs_rect,
+                               uint32_t skip_window_id)
+{
+    if (node == NULL) {
+        return true;
+    }
+    if (!node_is_leaf(node)) {
+        bool first_ok = apply_visible_walk(daemon, node->first_child,
+                                           fs_window_id, fs_rect,
+                                           skip_window_id);
+        bool second_ok = apply_visible_walk(daemon, node->second_child,
+                                            fs_window_id, fs_rect,
+                                            skip_window_id);
+        return first_ok && second_ok;
+    }
+    if (skip_window_id != 0 && node->window_id == skip_window_id) {
+        return true;
+    }
+    return apply_visible_leaf(daemon, node, fs_window_id, fs_rect);
+}
+
 static bool apply_hidden_walk(Daemon *daemon, Node *node)
 {
     if (node == NULL) {
@@ -717,7 +729,21 @@ bool apply_desktop_frames(Daemon *daemon, int desktop_index, bool active)
                          : 0.0;
         fs_rect.y += pad;
         fs_rect.height = fs_rect.height > pad ? fs_rect.height - pad : 0.0;
-        ok = apply_visible_walk(daemon, desktop->tree.root, fs_id, fs_rect);
+        uint32_t priority_wid = desktop->focused_window_id;
+        bool priority_ok = true;
+        if (priority_wid != 0) {
+            Node *priority_node =
+                tree_find_window(&desktop->tree, priority_wid);
+            if (priority_node != NULL && node_is_leaf(priority_node)) {
+                priority_ok = apply_visible_leaf(daemon, priority_node, fs_id,
+                                                 fs_rect);
+            } else {
+                priority_wid = 0;
+            }
+        }
+        bool rest_ok = apply_visible_walk(daemon, desktop->tree.root, fs_id,
+                                          fs_rect, priority_wid);
+        ok = priority_ok && rest_ok;
     } else {
         ok = apply_hidden_walk(daemon, desktop->tree.root);
     }
@@ -3544,7 +3570,8 @@ void restore_hidden_windows(Daemon *daemon)
             continue;
         }
         layout_tree_preserve(daemon, &desktop->tree);
-        apply_visible_walk(daemon, desktop->tree.root, 0, (TreeRect){0.0, 0.0, 0.0, 0.0});
+        apply_visible_walk(daemon, desktop->tree.root, 0,
+                           (TreeRect){0.0, 0.0, 0.0, 0.0}, 0);
     }
     scratchpad_restore_all_visible(daemon);
     ax_batch_end();

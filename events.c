@@ -20,6 +20,7 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
                                   CFStringRef notification, void *context);
 static void schedule_display_reconfig(Daemon *daemon);
 static void retry_sync_timer_cb(CFRunLoopTimerRef timer, void *info);
+static void launch_watch_timer_cb(CFRunLoopTimerRef timer, void *info);
 
 static void stop_signal_handler(int signal_number)
 {
@@ -142,16 +143,343 @@ bool daemon_display_unavailable(const Daemon *daemon)
            CGDisplayIsAsleep(CGMainDisplayID());
 }
 
+#define LAUNCH_WATCH_CAP 8
+#define LAUNCH_WATCH_INTERVAL_SEC 0.004
+#define LAUNCH_WATCH_RESYNC_SEC 0.020
+#define LAUNCH_WATCH_TIMEOUT_SEC 0.80
+
+typedef struct {
+    pid_t pid;
+    CFAbsoluteTime deadline;
+    CFAbsoluteTime next_sync_at;
+    uint32_t last_wid;
+    bool last_onscreen;
+} LaunchWatchSlot;
+
+static LaunchWatchSlot g_launch_watches[LAUNCH_WATCH_CAP];
+static size_t g_launch_watch_count = 0;
+static CFRunLoopTimerRef g_launch_watch_timer = NULL;
+
+static void launch_watch_stop_timer(void)
+{
+    if (g_launch_watch_timer != NULL) {
+        CFRunLoopTimerInvalidate(g_launch_watch_timer);
+        CFRelease(g_launch_watch_timer);
+        g_launch_watch_timer = NULL;
+    }
+}
+
+static bool launch_watch_contains(pid_t pid)
+{
+    for (size_t i = 0; i < g_launch_watch_count; i++) {
+        if (g_launch_watches[i].pid == pid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void launch_watch_remove_pid(pid_t pid)
+{
+    for (size_t i = 0; i < g_launch_watch_count; i++) {
+        if (g_launch_watches[i].pid == pid) {
+            g_launch_watch_count--;
+            if (i != g_launch_watch_count) {
+                g_launch_watches[i] = g_launch_watches[g_launch_watch_count];
+            }
+            break;
+        }
+    }
+    if (g_launch_watch_count == 0) {
+        launch_watch_stop_timer();
+    }
+}
+
+static void launch_watch_clear_all(void)
+{
+    g_launch_watch_count = 0;
+    launch_watch_stop_timer();
+}
+
+static void launch_watch_probe(const pid_t *pids, size_t n,
+                               uint32_t *out_wids, bool *out_onscreen,
+                               bool *out_found)
+{
+    for (size_t i = 0; i < n; i++) {
+        out_wids[i] = 0;
+        out_onscreen[i] = false;
+        out_found[i] = false;
+    }
+    if (n == 0) {
+        return;
+    }
+    if (n > LAUNCH_WATCH_CAP) {
+        n = LAUNCH_WATCH_CAP;
+    }
+    double best_area[LAUNCH_WATCH_CAP];
+    for (size_t i = 0; i < n; i++) {
+        best_area[i] = 0.0;
+    }
+    CFArrayRef cg_list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (cg_list == NULL) {
+        return;
+    }
+    CFIndex count = CFArrayGetCount(cg_list);
+    for (CFIndex i = 0; i < count; i++) {
+        CFDictionaryRef info =
+            (CFDictionaryRef)CFArrayGetValueAtIndex(cg_list, i);
+        if (info == NULL || CFGetTypeID(info) != CFDictionaryGetTypeID()) {
+            continue;
+        }
+        CFNumberRef layer_ref = CFDictionaryGetValue(info, kCGWindowLayer);
+        int layer = -1;
+        if (layer_ref == NULL ||
+            CFGetTypeID(layer_ref) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(layer_ref, kCFNumberIntType, &layer) ||
+            layer != 0) {
+            continue;
+        }
+        CFNumberRef pid_ref = CFDictionaryGetValue(info, kCGWindowOwnerPID);
+        int owner_pid = 0;
+        if (pid_ref == NULL ||
+            CFGetTypeID(pid_ref) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(pid_ref, kCFNumberIntType, &owner_pid) ||
+            owner_pid <= 0) {
+            continue;
+        }
+        size_t match = n;
+        for (size_t j = 0; j < n; j++) {
+            if (pids[j] == (pid_t)owner_pid) {
+                match = j;
+                break;
+            }
+        }
+        if (match == n) {
+            continue;
+        }
+        CFNumberRef wid_ref = CFDictionaryGetValue(info, kCGWindowNumber);
+        int64_t wid64 = 0;
+        if (wid_ref == NULL ||
+            CFGetTypeID(wid_ref) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(wid_ref, kCFNumberSInt64Type, &wid64) ||
+            wid64 <= 0 || wid64 > UINT32_MAX) {
+            continue;
+        }
+        CFTypeRef bounds_ref = CFDictionaryGetValue(info, kCGWindowBounds);
+        if (bounds_ref == NULL ||
+            CFGetTypeID(bounds_ref) != CFDictionaryGetTypeID()) {
+            continue;
+        }
+        CGRect bounds = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)bounds_ref,
+                                                    &bounds)) {
+            continue;
+        }
+        if (bounds.size.width < 350.0 || bounds.size.height < 250.0) {
+            continue;
+        }
+        bool onscreen = false;
+        CFTypeRef onscreen_ref = CFDictionaryGetValue(info,
+                                                      kCGWindowIsOnscreen);
+        if (onscreen_ref != NULL &&
+            CFGetTypeID(onscreen_ref) == CFBooleanGetTypeID()) {
+            onscreen = CFBooleanGetValue((CFBooleanRef)onscreen_ref) == true;
+        }
+        double area = bounds.size.width * bounds.size.height;
+        if (out_found[match]) {
+            if (onscreen != out_onscreen[match]) {
+                if (!onscreen) {
+                    continue;
+                }
+            } else if (area <= best_area[match]) {
+                continue;
+            }
+        }
+        out_found[match] = true;
+        out_wids[match] = (uint32_t)wid64;
+        out_onscreen[match] = onscreen;
+        best_area[match] = area;
+    }
+    CFRelease(cg_list);
+}
+
+static bool launch_watch_add(Daemon *daemon, pid_t pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    size_t slot_index = g_launch_watch_count;
+    for (size_t i = 0; i < g_launch_watch_count; i++) {
+        if (g_launch_watches[i].pid == pid) {
+            slot_index = i;
+            break;
+        }
+    }
+    if (slot_index == g_launch_watch_count) {
+        if (g_launch_watch_count >= LAUNCH_WATCH_CAP) {
+            return false;
+        }
+        g_launch_watches[g_launch_watch_count].pid = pid;
+        g_launch_watch_count++;
+    }
+    LaunchWatchSlot *slot = &g_launch_watches[slot_index];
+    slot->deadline = CFAbsoluteTimeGetCurrent() + LAUNCH_WATCH_TIMEOUT_SEC;
+    slot->next_sync_at = 0.0;
+    slot->last_wid = 0;
+    slot->last_onscreen = false;
+    if (g_launch_watch_timer == NULL) {
+        CFRunLoopTimerContext context = {0, daemon, NULL, NULL, NULL};
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+            kCFAllocatorDefault, now + LAUNCH_WATCH_INTERVAL_SEC,
+            LAUNCH_WATCH_INTERVAL_SEC, 0, 0, launch_watch_timer_cb, &context);
+        if (timer == NULL) {
+            launch_watch_remove_pid(pid);
+            return false;
+        }
+        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+        g_launch_watch_timer = timer;
+    }
+    return true;
+}
+
+static void launch_watch_timer_cb(CFRunLoopTimerRef timer, void *info)
+{
+    (void)timer;
+    Daemon *d = (Daemon *)info;
+    if (d == NULL || d->shutting_down || daemon_display_unavailable(d)) {
+        launch_watch_clear_all();
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    pid_t expired[LAUNCH_WATCH_CAP];
+    size_t expired_count = 0;
+    for (size_t i = 0; i < g_launch_watch_count;) {
+        pid_t pid = g_launch_watches[i].pid;
+        if (now >= g_launch_watches[i].deadline) {
+            if (expired_count < LAUNCH_WATCH_CAP) {
+                expired[expired_count++] = pid;
+            }
+            launch_watch_remove_pid(pid);
+        } else {
+            i++;
+        }
+    }
+    pid_t pids[LAUNCH_WATCH_CAP];
+    size_t active_count = g_launch_watch_count;
+    for (size_t i = 0; i < active_count; i++) {
+        pids[i] = g_launch_watches[i].pid;
+    }
+    uint32_t wids[LAUNCH_WATCH_CAP];
+    bool onscreen[LAUNCH_WATCH_CAP];
+    bool found[LAUNCH_WATCH_CAP];
+    launch_watch_probe(pids, active_count, wids, onscreen, found);
+    for (size_t i = 0; i < active_count; i++) {
+        if (!found[i]) {
+            continue;
+        }
+        pid_t pid = pids[i];
+        size_t slot_index = g_launch_watch_count;
+        for (size_t j = 0; j < g_launch_watch_count; j++) {
+            if (g_launch_watches[j].pid == pid) {
+                slot_index = j;
+                break;
+            }
+        }
+        if (slot_index == g_launch_watch_count) {
+            continue;
+        }
+        LaunchWatchSlot *slot = &g_launch_watches[slot_index];
+        bool trigger = (wids[i] != slot->last_wid) ||
+                       (onscreen[i] && !slot->last_onscreen) ||
+                       (now >= slot->next_sync_at);
+        if (!trigger || d->is_applying_layout || d->syncing) {
+            continue;
+        }
+        slot->last_wid = wids[i];
+        slot->last_onscreen = onscreen[i];
+        slot->next_sync_at = now + LAUNCH_WATCH_RESYNC_SEC;
+        bool ran = sync_windows(d, false);
+        if (ran && d->last_sync_changed &&
+            find_observer(d, pid) != NULL) {
+            launch_watch_remove_pid(pid);
+        } else {
+            for (size_t post_idx = 0; post_idx < g_launch_watch_count; post_idx++) {
+                if (g_launch_watches[post_idx].pid == pid) {
+                    g_launch_watches[post_idx].next_sync_at =
+                        CFAbsoluteTimeGetCurrent() + LAUNCH_WATCH_RESYNC_SEC;
+                    break;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < expired_count; i++) {
+        pid_t pid = expired[i];
+        if (find_observer(d, pid) == NULL) {
+            ensure_observer(d, pid);
+        }
+    }
+    if (g_launch_watch_count == 0) {
+        launch_watch_stop_timer();
+    }
+}
+
+static void launch_watch_handle_missing_observer(Daemon *daemon, pid_t pid,
+                                                 double fallback_retry_delay)
+{
+    uint32_t wid = 0;
+    bool ons = false;
+    bool found = false;
+    launch_watch_probe(&pid, 1, &wid, &ons, &found);
+    if (found && !daemon->is_applying_layout && !daemon->syncing) {
+        bool sync_ran = sync_windows(daemon, false);
+        if (sync_ran && daemon->last_sync_changed &&
+            find_observer(daemon, pid) != NULL) {
+            return;
+        }
+    }
+    if (launch_watch_add(daemon, pid)) {
+        return;
+    }
+    ensure_observer(daemon, pid);
+    if (daemon_display_unavailable(daemon)) {
+        return;
+    }
+    if (find_observer(daemon, pid) != NULL &&
+        !daemon->is_applying_layout && !daemon->syncing) {
+        bool sync_ran = sync_windows(daemon, false);
+        if (!sync_ran || !daemon->last_sync_changed) {
+            request_retry_sync(daemon, fallback_retry_delay);
+        }
+    } else {
+        request_retry_sync(daemon, fallback_retry_delay);
+    }
+}
+
 void ws_on_app_launch(pid_t pid, void *ctx)
 {
     Daemon *daemon = (Daemon *)ctx;
     if (daemon == NULL || daemon->shutting_down || pid <= 0) {
         return;
     }
-    ensure_observer(daemon, pid);
-    if (!daemon_display_unavailable(daemon)) {
-        request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+    if (daemon_display_unavailable(daemon)) {
+        return;
     }
+    if (find_observer(daemon, pid) != NULL) {
+        if (!daemon->is_applying_layout && !daemon->syncing) {
+            bool sync_ran = sync_windows(daemon, false);
+            if (!sync_ran || !daemon->last_sync_changed) {
+                request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+            }
+        } else {
+            request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
+        }
+        return;
+    }
+    launch_watch_handle_missing_observer(daemon, pid,
+                                         FAST_RETRY_SYNC_DELAY_SEC);
 }
 
 void ws_on_app_activate(pid_t pid, void *ctx)
@@ -160,11 +488,9 @@ void ws_on_app_activate(pid_t pid, void *ctx)
     if (daemon == NULL || daemon->shutting_down || pid <= 0) {
         return;
     }
-    if (find_observer(daemon, pid) == NULL) {
-        ensure_observer(daemon, pid);
-        if (!daemon_display_unavailable(daemon)) {
-            request_retry_sync(daemon, 0.03);
-        }
+    if (!daemon_display_unavailable(daemon) &&
+        find_observer(daemon, pid) == NULL && !launch_watch_contains(pid)) {
+        launch_watch_handle_missing_observer(daemon, pid, 0.03);
     }
     if (!daemon_display_unavailable(daemon) &&
         !daemon->is_applying_layout &&
@@ -212,6 +538,7 @@ void ws_on_app_terminate(pid_t pid, void *ctx)
         return;
     }
     bool had_observer = find_observer(daemon, pid) != NULL;
+    launch_watch_remove_pid(pid);
     remove_observer(daemon, pid);
     if (had_observer && !daemon_display_unavailable(daemon)) {
         request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
@@ -236,6 +563,7 @@ void ws_on_sleep(void *ctx)
         return;
     }
     daemon->system_asleep = true;
+    launch_watch_clear_all();
     cancel_retry_sync_timer(daemon);
 }
 
@@ -263,6 +591,7 @@ void ws_on_screen_lock(void *ctx)
         return;
     }
     daemon->screen_locked = true;
+    launch_watch_clear_all();
     cancel_retry_sync_timer(daemon);
 }
 
@@ -1091,6 +1420,7 @@ bool setup_scan_timer(Daemon *daemon)
 
 void cleanup_scan_timer(Daemon *daemon)
 {
+    launch_watch_clear_all();
     if (daemon->scan_timer != NULL) {
         CFRunLoopTimerInvalidate(daemon->scan_timer);
         CFRelease(daemon->scan_timer);

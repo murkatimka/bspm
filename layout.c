@@ -1158,6 +1158,7 @@ void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
 
     Node *found = NULL;
     int found_desktop = -1;
+    bool focused_unmanaged_onscreen = false;
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         Node *node = node_by_ax_element_walk(daemon->desktops[i].tree.root,
                                              element, NULL, i);
@@ -1175,13 +1176,33 @@ void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
                                                 &focused_ref);
         if (error == kAXErrorSuccess && focused_ref != NULL &&
             CFGetTypeID(focused_ref) == AXUIElementGetTypeID()) {
+            AXUIElementRef focused_win = (AXUIElementRef)focused_ref;
             for (int i = 0; i < DESKTOP_COUNT; i++) {
                 Node *node = node_by_ax_element_walk(daemon->desktops[i].tree.root,
-                                                     (AXUIElementRef)focused_ref, NULL, i);
+                                                     focused_win, NULL, i);
                 if (node != NULL) {
                     found = node;
                     found_desktop = i;
                     break;
+                }
+            }
+            if (found == NULL) {
+                bool is_scratchpad =
+                    scratchpad_find_by_ax(daemon, focused_win) >= 0;
+                uint32_t focused_wid = 0;
+                if (!is_scratchpad &&
+                    ax_get_window_id(focused_win, &focused_wid) &&
+                    scratchpad_find_by_window_id(daemon, focused_wid) >= 0) {
+                    is_scratchpad = true;
+                }
+                double fx = 0.0, fy = 0.0, fw = 0.0, fh = 0.0;
+                if (!is_scratchpad &&
+                    !ax_window_is_minimized(focused_win) &&
+                    ax_get_window_frame(focused_win, &fx, &fy, &fw, &fh) &&
+                    fw > 0.0 && fh > 0.0 &&
+                    !ax_is_frame_offscreen(&daemon->park_cfg, fx, fy, fw, fh,
+                                           AX_PARK_SLIVER_PX)) {
+                    focused_unmanaged_onscreen = true;
                 }
             }
         }
@@ -1190,7 +1211,8 @@ void update_focus_from_element(Daemon *daemon, AXUIElementRef element,
         }
     }
 
-    if (found == NULL && is_app_activation && event_pid > 0) {
+    if (found == NULL && is_app_activation && event_pid > 0 &&
+        !focused_unmanaged_onscreen) {
         Node *active_valid = NULL;
         bool active_any = false;
         find_active_pid_walk(

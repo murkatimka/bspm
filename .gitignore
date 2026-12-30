@@ -3,6 +3,7 @@
 /bspm-bar
 /test_tree
 /test_park_geom
+/test_parked_ledger
 *.o
 *.dSYM/
 .DS_Store

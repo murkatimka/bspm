@@ -11,6 +11,7 @@
 #include <sys/types.h>
 
 #include "ax.h"
+#include "parked_ledger.h"
 #include "tree.h"
 
 #define DESKTOP_COUNT 9
@@ -219,6 +220,9 @@ typedef struct Daemon {
 
     ScratchpadSlot scratchpads[SCRATCHPAD_SLOTS];
 
+    ParkedLedger parked_ledger;
+    bool parked_ledger_dirty;
+
     int subscribers[8];
     char last_status[128];
 } Daemon;
@@ -309,6 +313,11 @@ bool bspmrc_is_executable(void);
 void schedule_bspmrc_launch(Daemon *d);
 void restore_hidden_windows(Daemon *daemon);
 void load_default_rules(Daemon *daemon);
+bool parked_ledger_record_park(Daemon *daemon, uint32_t window_id,
+                               pid_t pid, ParkRect frame);
+void parked_ledger_forget_window(Daemon *daemon, uint32_t window_id,
+                                 bool flush_now);
+void parked_ledger_flush(Daemon *daemon);
 
 /* events.c */
 void cleanup_signals(Daemon *daemon);

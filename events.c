@@ -85,6 +85,8 @@ bool setup_signals(Daemon *daemon)
     sigemptyset(&action.sa_mask);
     (void)sigaction(SIGINT, &action, NULL);
     (void)sigaction(SIGTERM, &action, NULL);
+    (void)sigaction(SIGHUP, &action, NULL);
+    (void)sigaction(SIGQUIT, &action, NULL);
 
     struct sigaction ignore;
     memset(&ignore, 0, sizeof(ignore));
@@ -1130,6 +1132,7 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
                 pid_t sp_pid = daemon->scratchpads[sp_slot].pid > 0
                                    ? daemon->scratchpads[sp_slot].pid
                                    : destroyed_pid;
+                parked_ledger_forget_window(daemon, sp_wid, true);
                 scratchpad_clear_slot(daemon, sp_slot);
                 record_window_destroyed(daemon, sp_pid);
                 cancel_pending_focus_for_destroy(daemon, sp_pid, sp_wid);
@@ -1160,6 +1163,7 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
         }
         uint32_t destroyed_window_id = node->window_id;
         record_window_destroyed(daemon, pid);
+        parked_ledger_forget_window(daemon, destroyed_window_id, true);
         cancel_pending_focus_for_destroy(daemon, pid, destroyed_window_id);
 
         bool on_active = desktop_index == daemon->active_desktop;

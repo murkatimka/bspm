@@ -72,6 +72,191 @@ static int acquire_instance_lock(Daemon *daemon)
     return 0;
 }
 
+static void replay_parked_ledger(ParkedLedger *ledger,
+                                 const AxParkConfig *cfg,
+                                 int *out_restored, int *out_failed)
+{
+    if (out_restored != NULL) {
+        *out_restored = 0;
+    }
+    if (out_failed != NULL) {
+        *out_failed = 0;
+    }
+    if (ledger == NULL) {
+        return;
+    }
+    int restored = 0;
+    int failed = 0;
+    ParkRect displays[PARK_GEOM_MAX_DISPLAYS];
+    size_t display_count =
+        ax_get_active_display_bounds(displays, PARK_GEOM_MAX_DISPLAYS);
+    ParkRect fallback = ax_get_main_display_bounds();
+
+    size_t i = 0;
+    while (i < ledger->count) {
+        ParkedEntry entry = ledger->entries[i];
+        bool drop = false;
+        uint64_t sec = 0;
+        uint64_t usec = 0;
+        if (!ax_get_process_start_time(entry.pid, &sec, &usec) ||
+            sec != entry.proc_start_sec || usec != entry.proc_start_usec) {
+            drop = true;
+        }
+        AXUIElementRef window = NULL;
+        if (!drop) {
+            window = ax_copy_window_ref(entry.pid, entry.window_id);
+            if (window == NULL) {
+                drop = true;
+            }
+        }
+        if (!drop) {
+            double x = 0.0;
+            double y = 0.0;
+            double w = 0.0;
+            double h = 0.0;
+            if (!ax_get_window_frame(window, &x, &y, &w, &h)) {
+                failed++;
+            } else if (!ax_is_frame_offscreen(cfg, x, y, w, h,
+                                              AX_PARK_SLIVER_PX)) {
+                drop = true;
+            } else {
+                ParkRect saved = {entry.x, entry.y, entry.width,
+                                  entry.height};
+                ParkRect current = {x, y, w, h};
+                double rx = 0.0;
+                double ry = 0.0;
+                if (parked_clamp_restore_point(saved, current, displays,
+                                               display_count, fallback,
+                                               &rx, &ry)) {
+                    if (ax_move_only(window, rx, ry)) {
+                        drop = true;
+                        restored++;
+                    } else {
+                        failed++;
+                    }
+                } else {
+                    failed++;
+                }
+            }
+        }
+        if (window != NULL) {
+            CFRelease(window);
+        }
+        if (drop) {
+            (void)parked_ledger_remove(ledger, entry.window_id);
+        } else {
+            i++;
+        }
+    }
+    (void)parked_ledger_save(ledger);
+    if (out_restored != NULL) {
+        *out_restored = restored;
+    }
+    if (out_failed != NULL) {
+        *out_failed = failed;
+    }
+}
+
+static void warn_if_daemon_running(void)
+{
+    char dir[PATH_MAX];
+    if (!resolve_bspm_dir(dir, sizeof(dir), false)) {
+        return;
+    }
+    char lock_path[PATH_MAX];
+    int n = snprintf(lock_path, sizeof(lock_path), "%s/bspm.lock", dir);
+    if (n <= 0 || (size_t)n >= sizeof(lock_path)) {
+        return;
+    }
+    int fd = open(lock_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    if (flock(fd, LOCK_SH | LOCK_NB) != 0 &&
+        (errno == EWOULDBLOCK || errno == EAGAIN)) {
+        fputs("bspm: warning: a live daemon instance appears to be running; "
+              "--rescue may conflict with its layout management\n",
+              stderr);
+    } else {
+        (void)flock(fd, LOCK_UN);
+    }
+    close(fd);
+}
+
+static int run_rescue(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+    warn_if_daemon_running();
+    if (!ax_check_permissions()) {
+        return 1;
+    }
+
+    signal(SIGALRM, SIG_DFL);
+    alarm(10);
+
+    ParkedLedger ledger;
+    parked_ledger_init(&ledger);
+    if (!parked_ledger_load(&ledger)) {
+        parked_ledger_init(&ledger);
+    }
+    AxParkConfig cfg = { AX_PARK_BOTTOM_RIGHT, 0 };
+    int ledger_restored = 0;
+    int failed = 0;
+    replay_parked_ledger(&ledger, &cfg, &ledger_restored, &failed);
+
+    int scan_restored = 0;
+    AxWindowList list;
+    memset(&list, 0, sizeof(list));
+    if (ax_list_windows(&list)) {
+        ParkRect main_bounds = ax_get_main_display_bounds();
+        size_t slot = 0;
+        for (size_t i = 0; i < list.count; i++) {
+            AXUIElementRef element = list.windows[i].element;
+            if (element == NULL) {
+                continue;
+            }
+            if (ax_window_is_minimized(element)) {
+                continue;
+            }
+            double x = 0.0;
+            double y = 0.0;
+            double w = 0.0;
+            double h = 0.0;
+            if (!ax_get_window_frame(element, &x, &y, &w, &h)) {
+                continue;
+            }
+            if (!ax_is_frame_offscreen(&cfg, x, y, w, h,
+                                       AX_PARK_SLIVER_PX)) {
+                continue;
+            }
+            double step = (double)(slot % 8) * 24.0;
+            double tx = main_bounds.x + 24.0 + step;
+            double ty = main_bounds.y + 24.0 + step;
+            ParkRect saved = {tx, ty, w > 0.0 ? w : 400.0,
+                              h > 0.0 ? h : 300.0};
+            ParkRect current = {x, y, w, h};
+            double rx = tx;
+            double ry = ty;
+            (void)parked_clamp_restore_point(saved, current, NULL, 0,
+                                             main_bounds, &rx, &ry);
+            if (ax_move_only(element, rx, ry)) {
+                scan_restored++;
+                slot++;
+            } else {
+                failed++;
+            }
+        }
+        ax_window_list_destroy(&list);
+    }
+
+    int total_restored = ledger_restored + scan_restored;
+    printf("bspm --rescue: restored %d window(s) (ledger=%d, scan=%d, "
+           "failed=%d)\n",
+           total_restored, ledger_restored, scan_restored, failed);
+    alarm(0);
+    return failed == 0 ? 0 : 1;
+}
+
 static void cleanup_daemon(Daemon *daemon)
 {
     workspace_observer_stop();
@@ -124,12 +309,21 @@ static void cleanup_daemon(Daemon *daemon)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1) {
+        if (argc == 2 && strcmp(argv[1], "--rescue") == 0) {
+            return run_rescue();
+        }
+        fputs("usage: bspm [--rescue]\n", stderr);
+        return EX_USAGE;
+    }
     Daemon daemon;
     memset(&daemon, 0, sizeof(daemon));
     daemon.lock_fd = -1;
     daemon.socket_bound = false;
+    parked_ledger_init(&daemon.parked_ledger);
+    daemon.parked_ledger_dirty = false;
     int lock_status = acquire_instance_lock(&daemon);
     if (lock_status != 0) {
         return lock_status;
@@ -233,6 +427,11 @@ int main(void)
     };
     workspace_observer_start(&ws_cbs, &daemon);
 
+    if (!parked_ledger_load(&daemon.parked_ledger)) {
+        parked_ledger_init(&daemon.parked_ledger);
+    }
+    replay_parked_ledger(&daemon.parked_ledger, &daemon.park_cfg, NULL, NULL);
+
     state_load(&daemon);
     daemon.restoring_state = true;
     (void)sync_windows(&daemon, true);
@@ -253,6 +452,8 @@ int main(void)
     CFRunLoopRun();
     daemon.running = false;
     daemon.shutting_down = true;
+    signal(SIGALRM, SIG_DFL);
+    alarm(5);
     cancel_switch_timer(&daemon);
     cancel_resize_timer(&daemon);
     cancel_retry_sync_timer(&daemon);
@@ -263,5 +464,6 @@ int main(void)
     }
     restore_hidden_windows(&daemon);
     cleanup_daemon(&daemon);
+    alarm(0);
     return 0;
 }

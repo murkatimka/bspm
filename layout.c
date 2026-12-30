@@ -23,6 +23,66 @@
 #include <string.h>
 #include <unistd.h>
 
+bool parked_ledger_record_park(Daemon *daemon, uint32_t window_id,
+                               pid_t pid, ParkRect frame)
+{
+    if (daemon == NULL || window_id == 0 || pid <= 0) {
+        return false;
+    }
+    ParkedEntry entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.window_id = window_id;
+    entry.pid = pid;
+    if (!ax_get_process_start_time(pid, &entry.proc_start_sec,
+                                   &entry.proc_start_usec)) {
+        entry.proc_start_sec = 0;
+        entry.proc_start_usec = 0;
+    }
+    TrackedWindow *tracked = tracked_get(daemon, window_id);
+    if (tracked != NULL && tracked->app_id[0] != '\0') {
+        snprintf(entry.app_id, sizeof(entry.app_id), "%s", tracked->app_id);
+    } else {
+        resolve_app_id(pid, entry.app_id, sizeof(entry.app_id));
+    }
+    entry.x = frame.x;
+    entry.y = frame.y;
+    entry.width = frame.width;
+    entry.height = frame.height;
+    if (!parked_ledger_upsert(&daemon->parked_ledger, &entry)) {
+        return false;
+    }
+    if (parked_ledger_save(&daemon->parked_ledger)) {
+        daemon->parked_ledger_dirty = false;
+    } else {
+        daemon->parked_ledger_dirty = true;
+    }
+    return true;
+}
+
+void parked_ledger_forget_window(Daemon *daemon, uint32_t window_id,
+                                 bool flush_now)
+{
+    if (daemon == NULL || window_id == 0) {
+        return;
+    }
+    if (parked_ledger_remove(&daemon->parked_ledger, window_id)) {
+        daemon->parked_ledger_dirty = true;
+    }
+    if (flush_now) {
+        parked_ledger_flush(daemon);
+    }
+}
+
+void parked_ledger_flush(Daemon *daemon)
+{
+    if (daemon == NULL || !daemon->parked_ledger_dirty) {
+        return;
+    }
+    if (parked_ledger_save(&daemon->parked_ledger)) {
+        daemon->parked_ledger_dirty = false;
+    }
+}
+
 size_t count_tiling_leaves(const Node *node)
 {
     if (node == NULL) {
@@ -548,6 +608,12 @@ static bool move_node_hidden(Daemon *daemon, Node *node)
     TrackedWindow *tracked = tracked_get(daemon, node->window_id);
     bool have_saved = false;
     TreeRect saved = {0.0, 0.0, 0.0, 0.0};
+    if (node->floating && tracked != NULL && tracked->has_saved_frame &&
+        tracked->saved_frame.width > 0.0 &&
+        tracked->saved_frame.height > 0.0) {
+        saved = tracked->saved_frame;
+        have_saved = true;
+    }
     if (node->floating && tracked != NULL && !tracked->is_hidden &&
         node->ax_ref != NULL) {
         double x = 0.0;
@@ -564,6 +630,21 @@ static bool move_node_hidden(Daemon *daemon, Node *node)
             have_saved = true;
         }
     }
+    if (!have_saved && node->rect.width > 0.0 && node->rect.height > 0.0) {
+        saved = node->rect;
+        have_saved = true;
+    }
+    if (!have_saved && node->ax_ref != NULL) {
+        double x = 0.0;
+        double y = 0.0;
+        double w = 0.0;
+        double h = 0.0;
+        if (ax_get_window_frame((AXUIElementRef)node->ax_ref, &x, &y, &w, &h) &&
+            w > 0.0 && h > 0.0) {
+            saved = (TreeRect){x, y, w, h};
+            have_saved = true;
+        }
+    }
 
     bool ok = true;
     bool minimized = node->ax_ref != NULL &&
@@ -574,6 +655,22 @@ static bool move_node_hidden(Daemon *daemon, Node *node)
         double px = 0.0;
         double py = 0.0;
         (void)node_park_point(daemon, node, &px, &py);
+        bool recorded = false;
+        if (have_saved) {
+            pid_t pid = 0;
+            if (tracked != NULL && tracked->pid > 0) {
+                pid = tracked->pid;
+            } else if (AXUIElementGetPid((AXUIElementRef)node->ax_ref,
+                                         &pid) != kAXErrorSuccess) {
+                pid = 0;
+            }
+            if (pid > 0) {
+                ParkRect restore = {saved.x, saved.y, saved.width,
+                                    saved.height};
+                recorded = parked_ledger_record_park(daemon, node->window_id,
+                                                     pid, restore);
+            }
+        }
         bool previous = daemon->is_applying_layout;
         daemon->is_applying_layout = true;
         ok = ax_move_only((AXUIElementRef)node->ax_ref, px, py);
@@ -581,6 +678,17 @@ static bool move_node_hidden(Daemon *daemon, Node *node)
         if (ok) {
             ax_park_observe_move(&daemon->park_cfg,
                                  (AXUIElementRef)node->ax_ref, px, py);
+        } else if (recorded) {
+            double fx = 0.0;
+            double fy = 0.0;
+            double fw = 0.0;
+            double fh = 0.0;
+            if (ax_get_window_frame((AXUIElementRef)node->ax_ref,
+                                    &fx, &fy, &fw, &fh) &&
+                !ax_is_frame_offscreen(&daemon->park_cfg, fx, fy, fw, fh,
+                                       AX_PARK_SLIVER_PX)) {
+                parked_ledger_forget_window(daemon, node->window_id, true);
+            }
         }
     }
 
@@ -632,9 +740,13 @@ static bool apply_visible_leaf(Daemon *daemon, Node *node,
         if (ax_window_is_minimized((AXUIElementRef)node->ax_ref)) {
             return true;
         }
-        return ax_move_resize((AXUIElementRef)node->ax_ref,
-                              CGRectMake(fs_rect.x, fs_rect.y,
-                                         fs_rect.width, fs_rect.height));
+        bool moved = ax_move_resize((AXUIElementRef)node->ax_ref,
+                                    CGRectMake(fs_rect.x, fs_rect.y,
+                                               fs_rect.width, fs_rect.height));
+        if (moved) {
+            parked_ledger_forget_window(daemon, node->window_id, false);
+        }
+        return moved;
     }
     if (node->floating) {
         if (node->ax_ref == NULL) {
@@ -655,6 +767,7 @@ static bool apply_visible_leaf(Daemon *daemon, Node *node,
             }
             node->rect = tracked->saved_frame;
             tracked->is_hidden = false;
+            parked_ledger_forget_window(daemon, node->window_id, false);
         } else if (tracked != NULL) {
             tracked->is_hidden = false;
         }
@@ -675,8 +788,12 @@ static bool apply_visible_leaf(Daemon *daemon, Node *node,
         tracked->last_applied_w = r.width;
         tracked->last_applied_h = r.height;
     }
-    return ax_move_resize((AXUIElementRef)node->ax_ref,
-                          CGRectMake(r.x, r.y, r.width, r.height));
+    bool moved = ax_move_resize((AXUIElementRef)node->ax_ref,
+                                CGRectMake(r.x, r.y, r.width, r.height));
+    if (moved) {
+        parked_ledger_forget_window(daemon, node->window_id, false);
+    }
+    return moved;
 }
 
 static bool apply_visible_walk(Daemon *daemon, Node *node,
@@ -757,6 +874,7 @@ bool apply_desktop_frames(Daemon *daemon, int desktop_index, bool active)
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     daemon->ignore_layout_events_until = now + LAYOUT_EVENT_COOLDOWN_SEC;
     daemon->self_apply_guard_until = now + SELF_APPLY_GUARD_SEC;
+    parked_ledger_flush(daemon);
     if (!ok) {
         request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
     }
@@ -1339,6 +1457,9 @@ bool sync_windows(Daemon *daemon, bool initial)
             }
         }
         if (remove_sp) {
+            if (!valid || fullscreen || (!in_live && !alive)) {
+                parked_ledger_forget_window(daemon, sp->window_id, true);
+            }
             scratchpad_clear_slot(daemon, s);
         }
     }
@@ -1423,6 +1544,7 @@ bool sync_windows(Daemon *daemon, bool initial)
                 destroyed_pid = 0;
             }
             record_window_destroyed(daemon, destroyed_pid);
+            parked_ledger_forget_window(daemon, window_id, true);
         }
         remove_window_node(daemon, desktop_index, node);
         changed = true;
@@ -3573,25 +3695,331 @@ void schedule_bspmrc_launch(Daemon *d)
     d->rc_timer = timer;
 }
 
+typedef struct {
+    uint32_t window_id;
+    pid_t pid;
+    AXUIElementRef ax_ref;
+    ParkRect saved;
+    double rx;
+    double ry;
+    bool active;
+} RestoreCandidate;
+
+typedef struct {
+    RestoreCandidate *items;
+    size_t count;
+    size_t capacity;
+} RestoreCandidateList;
+
+static void restore_candidate_list_free(RestoreCandidateList *list)
+{
+    if (list == NULL) {
+        return;
+    }
+    free(list->items);
+    list->items = NULL;
+    list->count = 0;
+    list->capacity = 0;
+}
+
+static RestoreCandidate *restore_candidate_find(RestoreCandidateList *list,
+                                                uint32_t window_id)
+{
+    if (list == NULL || window_id == 0) {
+        return NULL;
+    }
+    for (size_t i = 0; i < list->count; i++) {
+        if (list->items[i].window_id == window_id) {
+            return &list->items[i];
+        }
+    }
+    return NULL;
+}
+
+static void restore_candidate_add(RestoreCandidateList *list,
+                                  uint32_t window_id, pid_t pid,
+                                  AXUIElementRef ax_ref, ParkRect saved)
+{
+    if (list == NULL || window_id == 0 || ax_ref == NULL ||
+        restore_candidate_find(list, window_id) != NULL) {
+        return;
+    }
+    if (list->count == list->capacity) {
+        size_t new_capacity = list->capacity == 0 ? 32 : list->capacity * 2;
+        RestoreCandidate *grown =
+            realloc(list->items, new_capacity * sizeof(*grown));
+        if (grown == NULL) {
+            return;
+        }
+        list->items = grown;
+        list->capacity = new_capacity;
+    }
+    RestoreCandidate *c = &list->items[list->count++];
+    memset(c, 0, sizeof(*c));
+    c->window_id = window_id;
+    c->pid = pid;
+    c->ax_ref = ax_ref;
+    c->saved = saved;
+    c->active = true;
+}
+
+static ParkRect restore_default_frame(const Daemon *daemon)
+{
+    ParkRect bounds = {
+        daemon->screen_rect.x,
+        daemon->screen_rect.y,
+        daemon->screen_rect.width,
+        daemon->screen_rect.height,
+    };
+    if (!(bounds.width > 0.0) || !(bounds.height > 0.0)) {
+        bounds = ax_get_main_display_bounds();
+    }
+    ParkRect frame = bounds;
+    frame.width = bounds.width * 0.70;
+    frame.height = bounds.height * 0.70;
+    frame.x = bounds.x + (bounds.width - frame.width) * 0.5;
+    frame.y = bounds.y + (bounds.height - frame.height) * 0.5;
+    return frame;
+}
+
+static void restore_collect_node_walk(Daemon *daemon, int desktop_index,
+                                      Node *node, RestoreCandidateList *list)
+{
+    if (node == NULL) {
+        return;
+    }
+    if (!node_is_leaf(node)) {
+        restore_collect_node_walk(daemon, desktop_index, node->first_child,
+                                  list);
+        restore_collect_node_walk(daemon, desktop_index, node->second_child,
+                                  list);
+        return;
+    }
+    if (node->window_id == 0 || node->ax_ref == NULL) {
+        return;
+    }
+    TrackedWindow *tracked = tracked_get(daemon, node->window_id);
+    bool should_restore = node->hidden ||
+                          (tracked != NULL && tracked->is_hidden) ||
+                          desktop_index != daemon->active_desktop;
+    if (!should_restore) {
+        return;
+    }
+    ParkRect saved = {0.0, 0.0, 0.0, 0.0};
+    bool have_saved = false;
+    const ParkedEntry *entry =
+        parked_ledger_find_const(&daemon->parked_ledger, node->window_id);
+    if (entry != NULL) {
+        saved = (ParkRect){entry->x, entry->y, entry->width, entry->height};
+        have_saved = saved.width > 0.0 && saved.height > 0.0;
+    }
+    if (!have_saved && node->floating && tracked != NULL &&
+        tracked->has_saved_frame && tracked->saved_frame.width > 0.0 &&
+        tracked->saved_frame.height > 0.0) {
+        saved = (ParkRect){tracked->saved_frame.x, tracked->saved_frame.y,
+                           tracked->saved_frame.width,
+                           tracked->saved_frame.height};
+        have_saved = true;
+    }
+    if (!have_saved && node->rect.width > 0.0 && node->rect.height > 0.0) {
+        saved = (ParkRect){node->rect.x, node->rect.y, node->rect.width,
+                           node->rect.height};
+        have_saved = true;
+    }
+    if (!have_saved) {
+        saved = restore_default_frame(daemon);
+    }
+    pid_t pid = 0;
+    if (!tracked_get_pid(daemon, node->window_id, &pid) || pid <= 0) {
+        if (AXUIElementGetPid((AXUIElementRef)node->ax_ref, &pid) !=
+            kAXErrorSuccess) {
+            pid = 0;
+        }
+    }
+    restore_candidate_add(list, node->window_id, pid,
+                          (AXUIElementRef)node->ax_ref, saved);
+}
+
+static void restore_candidates_clamp(Daemon *daemon, RestoreCandidateList *list,
+                                     CFAbsoluteTime deadline)
+{
+    ParkRect displays[PARK_GEOM_MAX_DISPLAYS];
+    size_t display_count =
+        ax_get_active_display_bounds(displays, PARK_GEOM_MAX_DISPLAYS);
+    ParkRect fallback = {
+        daemon->work_rect.x,
+        daemon->work_rect.y,
+        daemon->work_rect.width,
+        daemon->work_rect.height,
+    };
+    if (!(fallback.width > 0.0) || !(fallback.height > 0.0)) {
+        fallback = (ParkRect){
+            daemon->screen_rect.x,
+            daemon->screen_rect.y,
+            daemon->screen_rect.width,
+            daemon->screen_rect.height,
+        };
+    }
+    if (!(fallback.width > 0.0) || !(fallback.height > 0.0)) {
+        fallback = ax_get_main_display_bounds();
+    }
+    for (size_t i = 0; i < list->count; i++) {
+        RestoreCandidate *c = &list->items[i];
+        pid_t pid = c->pid;
+        if (pid <= 0 &&
+            AXUIElementGetPid(c->ax_ref, &pid) != kAXErrorSuccess) {
+            pid = 0;
+        }
+        c->pid = pid;
+        double x = 0.0;
+        double y = 0.0;
+        double w = 0.0;
+        double h = 0.0;
+        ParkRect current = c->saved;
+        if (CFAbsoluteTimeGetCurrent() < deadline &&
+            ax_get_window_frame(c->ax_ref, &x, &y, &w, &h)) {
+            current = (ParkRect){x, y, w, h};
+        }
+        double rx = fallback.x;
+        double ry = fallback.y;
+        if (!parked_clamp_restore_point(c->saved, current, displays,
+                                        display_count, fallback, &rx, &ry)) {
+            rx = fallback.x;
+            ry = fallback.y;
+        }
+        c->rx = rx;
+        c->ry = ry;
+        c->active = true;
+    }
+}
+
 void restore_hidden_windows(Daemon *daemon)
 {
+    if (daemon == NULL) {
+        return;
+    }
     bool previous = daemon->is_applying_layout;
     daemon->is_applying_layout = true;
-    ax_batch_begin();
+
+    RestoreCandidateList candidates;
+    memset(&candidates, 0, sizeof(candidates));
     for (int i = 0; i < DESKTOP_COUNT; i++) {
-        if (i == daemon->active_desktop) {
-            continue;
-        }
-        Desktop *desktop = &daemon->desktops[i];
-        if (desktop->tree.root == NULL) {
-            continue;
-        }
-        layout_tree_preserve(daemon, &desktop->tree);
-        apply_visible_walk(daemon, desktop->tree.root, 0,
-                           (TreeRect){0.0, 0.0, 0.0, 0.0}, 0);
+        restore_collect_node_walk(daemon, i,
+                                  daemon->desktops[i].tree.root, &candidates);
     }
-    scratchpad_restore_all_visible(daemon);
-    ax_batch_end();
+    for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
+        ScratchpadSlot *sp = &daemon->scratchpads[s];
+        if (sp->window_id == 0 || sp->ax_ref == NULL || sp->visible) {
+            continue;
+        }
+        ParkRect saved = {0.0, 0.0, 0.0, 0.0};
+        bool have_saved = false;
+        const ParkedEntry *entry =
+            parked_ledger_find_const(&daemon->parked_ledger, sp->window_id);
+        if (entry != NULL) {
+            saved = (ParkRect){entry->x, entry->y, entry->width,
+                               entry->height};
+            have_saved = saved.width > 0.0 && saved.height > 0.0;
+        }
+        if (!have_saved && sp->has_frame && sp->frame.width > 0.0 &&
+            sp->frame.height > 0.0) {
+            saved = (ParkRect){sp->frame.x, sp->frame.y, sp->frame.width,
+                               sp->frame.height};
+            have_saved = true;
+        }
+        if (!have_saved) {
+            saved = restore_default_frame(daemon);
+        }
+        pid_t pid = sp->pid;
+        if (pid <= 0 && AXUIElementGetPid(sp->ax_ref, &pid) !=
+                            kAXErrorSuccess) {
+            pid = 0;
+        }
+        restore_candidate_add(&candidates, sp->window_id, pid, sp->ax_ref,
+                              saved);
+    }
+    for (size_t i = 0; i < daemon->parked_ledger.count; i++) {
+        const ParkedEntry *entry = &daemon->parked_ledger.entries[i];
+        if (restore_candidate_find(&candidates, entry->window_id) != NULL) {
+            continue;
+        }
+        AXUIElementRef ax_ref = NULL;
+        Node *node = find_node_anywhere(daemon, entry->window_id, NULL);
+        if (node != NULL && node->ax_ref != NULL) {
+            ax_ref = (AXUIElementRef)node->ax_ref;
+        } else {
+            int slot =
+                scratchpad_find_by_window_id(daemon, entry->window_id);
+            if (slot >= 0 && daemon->scratchpads[slot].ax_ref != NULL) {
+                ax_ref = daemon->scratchpads[slot].ax_ref;
+            }
+        }
+        if (ax_ref == NULL) {
+            continue;
+        }
+        ParkRect saved = {entry->x, entry->y, entry->width, entry->height};
+        restore_candidate_add(&candidates, entry->window_id, entry->pid,
+                              ax_ref, saved);
+    }
+
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 3.0;
+    restore_candidates_clamp(daemon, &candidates, deadline);
+
+    for (size_t i = 0; i < candidates.count; i++) {
+        RestoreCandidate *c = &candidates.items[i];
+        if (!c->active || ax_pid_is_throttled_status(c->pid)) {
+            continue;
+        }
+        if (CFAbsoluteTimeGetCurrent() >= deadline) {
+            break;
+        }
+        if (ax_move_only(c->ax_ref, c->rx, c->ry)) {
+            (void)parked_ledger_remove(&daemon->parked_ledger,
+                                       c->window_id);
+            c->active = false;
+        }
+    }
+
+    pid_t *tried_pids = NULL;
+    size_t tried_count = 0;
+    if (candidates.count > 0) {
+        tried_pids = calloc(candidates.count, sizeof(*tried_pids));
+    }
+    if (tried_pids != NULL) {
+        for (size_t i = 0; i < candidates.count; i++) {
+            RestoreCandidate *c = &candidates.items[i];
+            if (!c->active || c->pid <= 0 ||
+                !ax_pid_is_throttled_status(c->pid)) {
+                continue;
+            }
+            bool already_tried = false;
+            for (size_t k = 0; k < tried_count; k++) {
+                if (tried_pids[k] == c->pid) {
+                    already_tried = true;
+                    break;
+                }
+            }
+            if (already_tried) {
+                continue;
+            }
+            if (CFAbsoluteTimeGetCurrent() >= deadline) {
+                break;
+            }
+            if (tried_count < candidates.count) {
+                tried_pids[tried_count++] = c->pid;
+            }
+            if (ax_move_only_bypass_throttle(c->ax_ref, c->rx, c->ry)) {
+                (void)parked_ledger_remove(&daemon->parked_ledger,
+                                           c->window_id);
+                c->active = false;
+            }
+        }
+        free(tried_pids);
+    }
+
+    daemon->parked_ledger_dirty = !parked_ledger_save(&daemon->parked_ledger);
+    restore_candidate_list_free(&candidates);
+
     daemon->is_applying_layout = previous;
     daemon->self_apply_guard_until =
         CFAbsoluteTimeGetCurrent() + SELF_APPLY_GUARD_SEC;

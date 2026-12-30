@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <libproc.h>
+#include <sys/proc_info.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
@@ -79,6 +80,42 @@ static bool ax_pid_is_throttled(pid_t pid)
         g_pid_blocks_dirty = false;
     }
     return throttled;
+}
+
+bool ax_pid_is_throttled_status(pid_t pid)
+{
+    return ax_pid_is_throttled(pid);
+}
+
+bool ax_get_process_start_time(pid_t pid, uint64_t *out_sec,
+                               uint64_t *out_usec)
+{
+    if (out_sec != NULL) {
+        *out_sec = 0;
+    }
+    if (out_usec != NULL) {
+        *out_usec = 0;
+    }
+    if (pid <= 0) {
+        return false;
+    }
+    struct proc_bsdinfo info;
+    memset(&info, 0, sizeof(info));
+    int got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info,
+                           (int)sizeof(info));
+    if (got != (int)sizeof(info)) {
+        return false;
+    }
+    if ((pid_t)info.pbi_pid != pid) {
+        return false;
+    }
+    if (out_sec != NULL) {
+        *out_sec = info.pbi_start_tvsec;
+    }
+    if (out_usec != NULL) {
+        *out_usec = info.pbi_start_tvusec;
+    }
+    return true;
 }
 
 static void ax_pid_clear_error(pid_t pid)
@@ -1356,6 +1393,47 @@ static void collect_windows_for_pid(pid_t pid, CgWindow *candidates, size_t cand
     CFRelease(app);
 }
 
+AXUIElementRef ax_copy_window_ref(pid_t pid, uint32_t window_id)
+{
+    if (pid <= 0 || window_id == 0) {
+        return NULL;
+    }
+    AXUIElementRef app = ax_create_application(pid);
+    if (app == NULL) {
+        return NULL;
+    }
+    CFTypeRef windows_ref = NULL;
+    AXError err = ax_copy_attribute_pid(app, kAXWindowsAttribute,
+                                        &windows_ref, pid);
+    if (err != kAXErrorSuccess || windows_ref == NULL ||
+        CFGetTypeID(windows_ref) != CFArrayGetTypeID()) {
+        if (windows_ref != NULL) {
+            CFRelease(windows_ref);
+        }
+        CFRelease(app);
+        return NULL;
+    }
+    AXUIElementRef found = NULL;
+    CFArrayRef ax_windows = (CFArrayRef)windows_ref;
+    CFIndex count = CFArrayGetCount(ax_windows);
+    for (CFIndex i = 0; i < count; i++) {
+        AXUIElementRef window =
+            (AXUIElementRef)CFArrayGetValueAtIndex(ax_windows, i);
+        if (window == NULL || CFGetTypeID(window) != AXUIElementGetTypeID()) {
+            continue;
+        }
+        ax_set_messaging_timeout(window);
+        uint32_t wid = 0;
+        if (sl_ax_get_window_id(window, &wid) && wid == window_id) {
+            found = (AXUIElementRef)CFRetain(window);
+            break;
+        }
+    }
+    CFRelease(windows_ref);
+    CFRelease(app);
+    return found;
+}
+
 static int cmp_uint32(const void *a, const void *b)
 {
     uint32_t va = *(const uint32_t *)a;
@@ -1771,16 +1849,17 @@ bool ax_move_resize(AXUIElementRef window, CGRect frame)
     return ok;
 }
 
-bool ax_move_only(AXUIElementRef window, double x, double y)
+static bool ax_move_only_impl(AXUIElementRef window, double x, double y,
+                              bool bypass_throttle)
 {
-    if (window == NULL) {
+    if (window == NULL || !isfinite(x) || !isfinite(y)) {
         return false;
     }
     pid_t pid = 0;
     if (AXUIElementGetPid(window, &pid) != kAXErrorSuccess || pid <= 0) {
         return false;
     }
-    if (ax_pid_is_throttled(pid)) {
+    if (!bypass_throttle && ax_pid_is_throttled(pid)) {
         return false;
     }
     ax_set_messaging_timeout(window);
@@ -1822,6 +1901,16 @@ bool ax_move_only(AXUIElementRef window, double x, double y)
         CFRelease(position_value);
     }
     return ok;
+}
+
+bool ax_move_only(AXUIElementRef window, double x, double y)
+{
+    return ax_move_only_impl(window, x, y, false);
+}
+
+bool ax_move_only_bypass_throttle(AXUIElementRef window, double x, double y)
+{
+    return ax_move_only_impl(window, x, y, true);
 }
 
 AxWindowKind ax_classify_window(AXUIElementRef window)
@@ -1961,6 +2050,30 @@ static ParkRect ax_park_rect_from_cg(CGRect rect)
 void ax_invalidate_park_cache(void)
 {
     park_geom_cache_invalidate(&g_park_cache);
+}
+
+size_t ax_get_active_display_bounds(ParkRect *out, size_t capacity)
+{
+    if (out == NULL || capacity == 0) {
+        return 0;
+    }
+    CGDirectDisplayID display_ids[AX_PARK_DISPLAY_MAX];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(AX_PARK_DISPLAY_MAX, display_ids, &count) !=
+        kCGErrorSuccess) {
+        return 0;
+    }
+    size_t written = 0;
+    for (uint32_t i = 0; i < count && written < capacity; i++) {
+        out[written++] =
+            ax_park_rect_from_cg(CGDisplayBounds(display_ids[i]));
+    }
+    return written;
+}
+
+ParkRect ax_get_main_display_bounds(void)
+{
+    return ax_park_rect_from_cg(CGDisplayBounds(CGMainDisplayID()));
 }
 
 static bool ax_ensure_park_cache(const AxParkConfig *cfg)

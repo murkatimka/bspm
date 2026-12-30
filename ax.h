@@ -10,6 +10,8 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "park_geom.h"
+
 /*
  * Check Accessibility trust at startup. If access is missing, prints a clear
  * message to stderr and returns false (the daemon exits with status 1).
@@ -68,6 +70,21 @@ bool ax_collect_manageable_window_ids(uint32_t *out_ids, size_t capacity,
 
 /* Move only the window position (no size read or write). */
 bool ax_move_only(AXUIElementRef window, double x, double y);
+
+/* Single position-only move attempts even when the PID is throttled. */
+bool ax_move_only_bypass_throttle(AXUIElementRef window, double x, double y);
+bool ax_pid_is_throttled_status(pid_t pid);
+
+/* Read process start time (sec/usec) via proc_pidinfo. */
+bool ax_get_process_start_time(pid_t pid, uint64_t *out_sec,
+                               uint64_t *out_usec);
+
+/* Return a retained AX window matching pid and CGWindowID, or NULL. */
+AXUIElementRef ax_copy_window_ref(pid_t pid, uint32_t window_id);
+
+/* Active display bounds and main display bounds for restore clamping. */
+size_t ax_get_active_display_bounds(ParkRect *out, size_t capacity);
+ParkRect ax_get_main_display_bounds(void);
 
 /*
  * Timeout-aware AX helpers. Every created element uses the centralized 0.15s

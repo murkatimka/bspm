@@ -1823,10 +1823,11 @@ bool sync_windows(Daemon *daemon, bool initial)
     }
 
     uint32_t last_added_id = 0;
+    size_t newly_claimed = 0;
     RestoreOrderEntry *restore_order = NULL;
     size_t restore_count = 0;
     if (list_ok) {
-        if (daemon->restoring_state && list.count > 0) {
+        if (restore_fsm_is_claiming(&daemon->restore_fsm) && list.count > 0) {
             restore_order = calloc(list.count, sizeof(*restore_order));
             if (restore_order != NULL) {
                 restore_count = list.count;
@@ -2036,6 +2037,7 @@ bool sync_windows(Daemon *daemon, bool initial)
             }
 
             bool have_saved = false;
+            bool claimed_saved = false;
             bool saved_has_frame = false;
             double saved_weight = 1.0;
             TreeRect saved_frame = {0.0, 0.0, 0.0, 0.0};
@@ -2053,7 +2055,7 @@ bool sync_windows(Daemon *daemon, bool initial)
                                              limbo_entry.saved_frame.width,
                                              limbo_entry.saved_frame.height};
                 }
-            } else if (daemon->restoring_state) {
+            } else if (restore_fsm_is_claiming(&daemon->restore_fsm)) {
                 SavedWindow *saved = NULL;
                 if (restore_order != NULL) {
                     if (restore_order[order_idx].eligible) {
@@ -2088,6 +2090,7 @@ bool sync_windows(Daemon *daemon, bool initial)
                 if (saved != NULL) {
                     saved->used = true;
                     have_saved = true;
+                    claimed_saved = true;
                     target_index = saved->desktop;
                     if (target_index < 0 || target_index >= DESKTOP_COUNT) {
                         target_index = daemon->active_desktop;
@@ -2145,6 +2148,9 @@ bool sync_windows(Daemon *daemon, bool initial)
             if (leaf == NULL) {
                 need_retry = true;
                 continue;
+            }
+            if (claimed_saved) {
+                newly_claimed++;
             }
             observe_window(daemon, window_id, list.windows[i].pid,
                            list.windows[i].element);
@@ -2252,6 +2258,18 @@ bool sync_windows(Daemon *daemon, bool initial)
         daemon->retry_needed = false;
         daemon->retry_layout_needed = false;
         daemon->retry_sync_attempts = 0;
+    }
+    if (restore_fsm_is_claiming(&daemon->restore_fsm)) {
+        double restore_now = CFAbsoluteTimeGetCurrent();
+        bool phase_changed = restore_fsm_on_sync(
+            &daemon->restore_fsm, newly_claimed, list_ok, restore_now);
+        daemon->restoring_state =
+            restore_fsm_is_claiming(&daemon->restore_fsm);
+        if (phase_changed || !restore_fsm_is_active(&daemon->restore_fsm)) {
+            restore_on_transition_done(daemon);
+        } else {
+            restore_schedule_timer(daemon);
+        }
     }
     scratchpad_process_pending(daemon);
     return true;
@@ -2428,6 +2446,7 @@ void reconfigure_displays(Daemon *daemon)
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         daemon->desktops[i].tree.bounds = daemon->work_rect;
     }
+    restore_on_display_available(daemon);
     ax_batch_begin();
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         if (i != daemon->active_desktop) {
@@ -2991,7 +3010,8 @@ static Node *find_move_snap_target(Daemon *d, AXUIElementRef element,
 void handle_window_moved(Daemon *daemon, AXUIElementRef element)
 {
     if (daemon == NULL || element == NULL || daemon->shutting_down ||
-        daemon->restoring_state || daemon->is_applying_layout) {
+        restore_fsm_is_claiming(&daemon->restore_fsm) ||
+        daemon->is_applying_layout) {
         return;
     }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -3030,7 +3050,9 @@ static void move_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
     }
     (void)timer;
 
-    if (d->shutting_down || d->restoring_state || d->is_applying_layout) {
+    if (d->shutting_down ||
+        restore_fsm_is_claiming(&d->restore_fsm) ||
+        d->is_applying_layout) {
         CFRelease(element);
         return;
     }

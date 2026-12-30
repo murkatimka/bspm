@@ -5,6 +5,7 @@
 /test_park_geom
 /test_parked_ledger
 /test_limbo
+/test_restore_fsm
 *.o
 *.dSYM/
 .DS_Store

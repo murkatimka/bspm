@@ -591,6 +591,7 @@ void ws_on_wake(void *ctx)
         daemon->retry_layout_needed = false;
         schedule_display_reconfig(daemon);
         request_retry_layout(daemon, 0.35);
+        restore_on_display_available(daemon);
     }
 }
 
@@ -619,6 +620,7 @@ void ws_on_screen_unlock(void *ctx)
         daemon->retry_layout_needed = false;
         schedule_display_reconfig(daemon);
         request_retry_layout(daemon, 0.35);
+        restore_on_display_available(daemon);
     }
 }
 
@@ -1393,8 +1395,12 @@ static void scan_timer_callback(CFRunLoopTimerRef timer, void *info)
     if (ax_pending_eui_restore_count() > 0) {
         (void)ax_flush_pending_eui_restores();
     }
-    if (daemon->restoring_state || daemon->retry_needed ||
-        daemon->syncing || daemon->is_applying_layout) {
+    if (daemon->restore_fsm.phase == RESTORE_WAITING_DISPLAY) {
+        restore_on_display_available(daemon);
+    }
+    if (restore_fsm_is_claiming(&daemon->restore_fsm) ||
+        daemon->retry_needed || daemon->syncing ||
+        daemon->is_applying_layout) {
         g_have_last_scan = false;
         (void)sync_windows(daemon, false);
         return;
@@ -1410,7 +1416,8 @@ static void scan_timer_callback(CFRunLoopTimerRef timer, void *info)
             return;
         }
         (void)sync_windows(daemon, false);
-        if (!daemon->retry_needed && !daemon->restoring_state) {
+        if (!daemon->retry_needed &&
+            !restore_fsm_is_claiming(&daemon->restore_fsm)) {
             memcpy(g_last_scan_ids, cur_ids, cur_count * sizeof(cur_ids[0]));
             g_last_scan_count = cur_count;
             g_have_last_scan = true;
@@ -1522,6 +1529,126 @@ void display_reconfig_callback(CGDirectDisplayID display,
         return;
     }
     schedule_display_reconfig(daemon);
+}
+
+void cancel_restore_timer(Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return;
+    }
+    if (daemon->restore_timer != NULL) {
+        CFRunLoopTimerInvalidate(daemon->restore_timer);
+        CFRelease(daemon->restore_timer);
+        daemon->restore_timer = NULL;
+    }
+}
+
+static void restore_timer_cb(CFRunLoopTimerRef timer, void *info)
+{
+    Daemon *d = (Daemon *)info;
+    if (d == NULL) {
+        return;
+    }
+    if (d->restore_timer == timer) {
+        d->restore_timer = NULL;
+        CFRunLoopTimerInvalidate(timer);
+        CFRelease(timer);
+    }
+    if (d->shutting_down) {
+        restore_fsm_force_done(&d->restore_fsm);
+        d->restoring_state = false;
+        return;
+    }
+    if (!restore_fsm_is_active(&d->restore_fsm)) {
+        return;
+    }
+    double now = CFAbsoluteTimeGetCurrent();
+    if (d->restore_fsm.phase == RESTORE_WAITING_DISPLAY &&
+        !daemon_display_unavailable(d)) {
+        if (restore_fsm_on_display_ready(&d->restore_fsm, now)) {
+            d->restoring_state = true;
+            bool ran = sync_windows(d, true);
+            if (!ran && restore_fsm_is_claiming(&d->restore_fsm)) {
+                restore_schedule_timer(d);
+            }
+            return;
+        }
+    }
+    bool phase_changed = restore_fsm_tick(&d->restore_fsm, now);
+    d->restoring_state = restore_fsm_is_claiming(&d->restore_fsm);
+    if (phase_changed || !restore_fsm_is_active(&d->restore_fsm)) {
+        restore_on_transition_done(d);
+    } else {
+        restore_schedule_timer(d);
+    }
+}
+
+void restore_schedule_timer(Daemon *daemon)
+{
+    if (daemon == NULL || daemon->shutting_down) {
+        return;
+    }
+    if (!restore_fsm_is_active(&daemon->restore_fsm)) {
+        cancel_restore_timer(daemon);
+        return;
+    }
+    double deadline = 0.0;
+    if (!restore_fsm_next_deadline(&daemon->restore_fsm, &deadline)) {
+        cancel_restore_timer(daemon);
+        return;
+    }
+    if (daemon->restore_timer != NULL &&
+        CFRunLoopTimerIsValid(daemon->restore_timer)) {
+        CFRunLoopTimerSetNextFireDate(daemon->restore_timer, deadline);
+        return;
+    }
+    cancel_restore_timer(daemon);
+    CFRunLoopTimerContext context = {0, daemon, NULL, NULL, NULL};
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+        kCFAllocatorDefault, deadline, 0.0, 0, 0,
+        restore_timer_cb, &context);
+    if (timer == NULL) {
+        restore_fsm_force_done(&daemon->restore_fsm);
+        restore_on_transition_done(daemon);
+        return;
+    }
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    daemon->restore_timer = timer;
+}
+
+void restore_on_display_available(Daemon *daemon)
+{
+    if (daemon == NULL || daemon->shutting_down) {
+        return;
+    }
+    if (daemon->restore_fsm.phase != RESTORE_WAITING_DISPLAY) {
+        return;
+    }
+    if (daemon_display_unavailable(daemon)) {
+        return;
+    }
+    double now = CFAbsoluteTimeGetCurrent();
+    if (!restore_fsm_on_display_ready(&daemon->restore_fsm, now)) {
+        return;
+    }
+    daemon->restoring_state = true;
+    bool ran = sync_windows(daemon, true);
+    if (!ran && restore_fsm_is_claiming(&daemon->restore_fsm)) {
+        restore_schedule_timer(daemon);
+    }
+}
+
+void restore_on_transition_done(Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return;
+    }
+    cancel_restore_timer(daemon);
+    daemon->restoring_state = false;
+    state_clear_saved_windows();
+    if (!daemon->shutting_down) {
+        state_save(daemon);
+    }
 }
 
 static double abs_double(double v)

@@ -266,6 +266,7 @@ static void cleanup_daemon(Daemon *daemon)
     cancel_retry_sync_timer(daemon);
     cancel_focus_guard_timers(daemon);
     cancel_display_reconfig_timer(daemon);
+    cancel_restore_timer(daemon);
     cancel_ffm_timer(daemon);
     if (daemon->rc_timer != NULL) {
         CFRunLoopTimerInvalidate(daemon->rc_timer);
@@ -367,6 +368,7 @@ int main(int argc, char **argv)
     daemon.rc_timer = NULL;
     daemon.shutting_down = false;
     daemon.restoring_state = false;
+    daemon.restore_timer = NULL;
     daemon.last_destroy_pid = 0;
     daemon.last_destroy_time = 0.0;
     daemon.system_asleep = false;
@@ -434,9 +436,26 @@ int main(int argc, char **argv)
     replay_parked_ledger(&daemon.parked_ledger, &daemon.park_cfg, NULL, NULL);
 
     state_load(&daemon);
-    daemon.restoring_state = true;
-    (void)sync_windows(&daemon, true);
-    daemon.restoring_state = false;
+    restore_fsm_init(&daemon.restore_fsm, state_saved_window_count(),
+                     !daemon_display_unavailable(&daemon),
+                     CFAbsoluteTimeGetCurrent());
+    daemon.restoring_state =
+        restore_fsm_is_claiming(&daemon.restore_fsm);
+    if (daemon.restore_fsm.phase == RESTORE_CLAIMING) {
+        bool ran = sync_windows(&daemon, true);
+        if (!ran && restore_fsm_is_claiming(&daemon.restore_fsm)) {
+            double now = CFAbsoluteTimeGetCurrent();
+            (void)restore_fsm_on_sync(&daemon.restore_fsm, 0, false, now);
+            restore_schedule_timer(&daemon);
+        }
+    } else if (daemon.restore_fsm.phase == RESTORE_WAITING_DISPLAY) {
+        restore_schedule_timer(&daemon);
+    } else {
+        if (!daemon_display_unavailable(&daemon)) {
+            (void)sync_windows(&daemon, true);
+        }
+        restore_on_transition_done(&daemon);
+    }
     ax_batch_begin();
     for (int i = 0; i < DESKTOP_COUNT; i++) {
         if (i != daemon.active_desktop) {
@@ -459,6 +478,9 @@ int main(int argc, char **argv)
     cancel_resize_timer(&daemon);
     cancel_retry_sync_timer(&daemon);
     cancel_focus_guard_timers(&daemon);
+    cancel_restore_timer(&daemon);
+    restore_fsm_force_done(&daemon.restore_fsm);
+    daemon.restoring_state = false;
     if (daemon.applied_desktop >= 0 &&
         daemon.applied_desktop < DESKTOP_COUNT) {
         daemon.active_desktop = daemon.applied_desktop;

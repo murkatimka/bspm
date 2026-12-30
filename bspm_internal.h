@@ -13,6 +13,7 @@
 #include "ax.h"
 #include "limbo.h"
 #include "parked_ledger.h"
+#include "restore_fsm.h"
 #include "tree.h"
 
 #define DESKTOP_COUNT 9
@@ -177,6 +178,8 @@ typedef struct Daemon {
     CFRunLoopTimerRef rc_timer;
     bool shutting_down;
     bool restoring_state;
+    RestoreFsm restore_fsm;
+    CFRunLoopTimerRef restore_timer;
     pid_t last_destroy_pid;
     CFAbsoluteTime last_destroy_time;
 
@@ -346,6 +349,10 @@ void cancel_display_reconfig_timer(Daemon *daemon);
 void display_reconfig_callback(CGDirectDisplayID display,
                                CGDisplayChangeSummaryFlags flags,
                                void *user_info);
+void cancel_restore_timer(Daemon *daemon);
+void restore_schedule_timer(Daemon *daemon);
+void restore_on_display_available(Daemon *daemon);
+void restore_on_transition_done(Daemon *daemon);
 void cancel_ffm_timer(Daemon *daemon);
 void sync_ffm_timer(Daemon *daemon);
 bool setup_signals(Daemon *daemon);
@@ -397,6 +404,7 @@ void sanitize_title(const char *src, char *dst, size_t cap);
 bool resolve_bspm_dir(char *out, size_t out_size, bool ensure_dir);
 void state_save(Daemon *d);
 void state_load(Daemon *d);
+void state_clear_saved_windows(void);
 
 /* scratchpad.c */
 bool parse_scratchpad_slot(const char *arg, int *out_slot);

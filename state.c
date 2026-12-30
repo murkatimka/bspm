@@ -25,6 +25,12 @@ SavedWindow *state_saved_window_at(size_t index)
     return &g_saved_windows[index];
 }
 
+void state_clear_saved_windows(void)
+{
+    memset(g_saved_windows, 0, sizeof(g_saved_windows));
+    g_saved_window_count = 0;
+}
+
 void resolve_app_id(pid_t pid, char *out, size_t cap)
 {
     if (out == NULL || cap == 0) {
@@ -243,7 +249,8 @@ static void resolve_state_path(char *out, size_t out_size, bool ensure_dir)
 
 void state_save(Daemon *d)
 {
-    if (d == NULL || d->shutting_down || d->restoring_state) {
+    if (d == NULL || d->shutting_down ||
+        !restore_fsm_allows_state_save(&d->restore_fsm)) {
         return;
     }
     char state_path[PATH_MAX];

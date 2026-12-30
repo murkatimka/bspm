@@ -5,9 +5,9 @@ FRAMEWORKS := -framework ApplicationServices -framework CoreFoundation -framewor
 BAR_FRAMEWORKS := -framework AppKit
 CODESIGN_IDENTITY ?= bspm-codesign
 
-BSPM_SRCS := bspm.c tracked.c scratchpad.c state.c ipc.c events.c layout.c park_geom.c parked_ledger.c limbo.c
+BSPM_SRCS := bspm.c tracked.c scratchpad.c state.c ipc.c events.c layout.c park_geom.c parked_ledger.c limbo.c restore_fsm.c
 BSPM_OBJS := $(BSPM_SRCS:.c=.o)
-BSPM_HDRS := bspm_internal.h tree.h ax.h workspace.h park_geom.h parked_ledger.h limbo.h
+BSPM_HDRS := bspm_internal.h tree.h ax.h workspace.h park_geom.h parked_ledger.h limbo.h restore_fsm.h
 
 .PHONY: all test clean
 
@@ -57,11 +57,15 @@ test_parked_ledger: test_parked_ledger.c parked_ledger.c parked_ledger.h park_ge
 test_limbo: test_limbo.c limbo.c limbo.h park_geom.c park_geom.h
 	$(CC) $(CFLAGS) test_limbo.c limbo.c park_geom.c -o $@
 
-test: test_tree test_park_geom test_parked_ledger test_limbo
+test_restore_fsm: test_restore_fsm.c restore_fsm.c restore_fsm.h
+	$(CC) $(CFLAGS) test_restore_fsm.c restore_fsm.c -o $@
+
+test: test_tree test_park_geom test_parked_ledger test_limbo test_restore_fsm
 	./test_tree
 	./test_park_geom
 	./test_parked_ledger
 	./test_limbo
+	./test_restore_fsm
 
 clean:
-	rm -f bspm bspc bspm-bar test_tree test_park_geom test_parked_ledger test_limbo *.o
+	rm -f bspm bspc bspm-bar test_tree test_park_geom test_parked_ledger test_limbo test_restore_fsm *.o

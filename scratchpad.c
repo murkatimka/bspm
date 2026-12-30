@@ -59,6 +59,7 @@ void scratchpad_clear_slot(Daemon *daemon, int slot)
     sp->visible = false;
     sp->has_frame = false;
     sp->frame = (TreeRect){0.0, 0.0, 0.0, 0.0};
+    scratchpad_fsm_clear(&sp->op_state, &sp->retry_count, &sp->suspended);
     if (window_id != 0 &&
         find_node_anywhere(daemon, window_id, NULL) == NULL) {
         tracked_remove(daemon, window_id);
@@ -108,15 +109,96 @@ static TreeRect scratchpad_compute_frame(Daemon *daemon, const ScratchpadSlot *s
     return r;
 }
 
-bool scratchpad_park_slot(Daemon *daemon, int slot)
+static pid_t scratchpad_slot_pid(const ScratchpadSlot *sp)
 {
-    if (daemon == NULL || slot < 0 || slot >= SCRATCHPAD_SLOTS) {
+    if (sp == NULL) {
+        return 0;
+    }
+    pid_t pid = sp->pid;
+    if (pid <= 0 && sp->ax_ref != NULL &&
+        AXUIElementGetPid(sp->ax_ref, &pid) != kAXErrorSuccess) {
+        pid = 0;
+    }
+    return pid;
+}
+
+static bool scratchpad_process_alive(pid_t pid)
+{
+    if (pid <= 0) {
         return false;
     }
+    uint64_t sec = 0;
+    uint64_t usec = 0;
+    return ax_get_process_start_time(pid, &sec, &usec);
+}
+
+static bool scratchpad_window_confirmed_onscreen(Daemon *daemon,
+                                                 AXUIElementRef ax_ref)
+{
+    double x = 0.0;
+    double y = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+    return ax_ref != NULL &&
+           ax_get_window_frame(ax_ref, &x, &y, &w, &h) &&
+           !ax_is_frame_offscreen(&daemon->park_cfg, x, y, w, h,
+                                  AX_PARK_SLIVER_PX);
+}
+
+static void scratchpad_apply_success_guards(Daemon *daemon)
+{
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    daemon->ignore_layout_events_until = now + LAYOUT_EVENT_COOLDOWN_SEC;
+    daemon->self_apply_guard_until = now + SELF_APPLY_GUARD_SEC;
+}
+
+static void scratchpad_record_pending_failure(Daemon *daemon, int slot,
+                                              bool schedule)
+{
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    bool was_park = sp->op_state == SP_OP_PENDING_PARK;
+    bool retry_left =
+        scratchpad_fsm_record_failure(&sp->op_state, &sp->retry_count);
+    if (!retry_left) {
+        if (was_park &&
+            scratchpad_window_confirmed_onscreen(daemon, sp->ax_ref)) {
+            parked_ledger_forget_window(daemon, sp->window_id, true);
+        }
+        return;
+    }
+    if (schedule) {
+        request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
+    }
+}
+
+static bool scratchpad_attempt_park(Daemon *daemon, int slot, bool schedule)
+{
     ScratchpadSlot *sp = &daemon->scratchpads[slot];
     if (sp->window_id == 0 || sp->ax_ref == NULL) {
         return false;
     }
+    pid_t pid = scratchpad_slot_pid(sp);
+    bool app_hidden = pid > 0 && ax_pid_is_hidden(pid);
+    bool minimized = ax_window_is_minimized(sp->ax_ref);
+    if (app_hidden || minimized) {
+        scratchpad_fsm_suspend(&sp->op_state, &sp->retry_count,
+                               &sp->suspended);
+        return false;
+    }
+    if (!ax_is_window_valid(sp->ax_ref)) {
+        if (!scratchpad_process_alive(pid)) {
+            parked_ledger_forget_window(daemon, sp->window_id, true);
+            limbo_remove(&daemon->limbo, sp->window_id);
+            scratchpad_clear_slot(daemon, slot);
+            return false;
+        }
+        if (sp->op_state != SP_OP_PENDING_PARK) {
+            scratchpad_fsm_request_park(&sp->op_state, &sp->retry_count);
+        }
+        scratchpad_record_pending_failure(daemon, slot, schedule);
+        return false;
+    }
+
     if (sp->visible) {
         double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
         if (ax_get_window_frame(sp->ax_ref, &x, &y, &w, &h) &&
@@ -145,54 +227,118 @@ bool scratchpad_park_slot(Daemon *daemon, int slot)
     double py = 0.0;
     (void)ax_get_park_point(&daemon->park_cfg, win_w, &px, &py);
 
-    bool ok = true;
-    if (!ax_window_is_minimized(sp->ax_ref)) {
-        ParkRect restore;
-        if (sp->has_frame && sp->frame.width > 0.0 &&
-            sp->frame.height > 0.0) {
-            restore = (ParkRect){sp->frame.x, sp->frame.y, sp->frame.width,
-                                 sp->frame.height};
-        } else {
-            TreeRect r = scratchpad_compute_frame(daemon, sp);
-            restore = (ParkRect){r.x, r.y, r.width, r.height};
-        }
-        pid_t park_pid = sp->pid;
-        if (park_pid <= 0 &&
-            AXUIElementGetPid(sp->ax_ref, &park_pid) != kAXErrorSuccess) {
-            park_pid = 0;
-        }
-        bool recorded = false;
-        if (park_pid > 0) {
-            recorded = parked_ledger_record_park(daemon, sp->window_id,
-                                                 park_pid, restore);
-        }
-        bool previous = daemon->is_applying_layout;
-        daemon->is_applying_layout = true;
-        ok = ax_move_only(sp->ax_ref, px, py);
-        daemon->is_applying_layout = previous;
-        if (ok) {
-            ax_park_observe_move(&daemon->park_cfg, sp->ax_ref, px, py);
-        } else if (recorded) {
-            double fx = 0.0;
-            double fy = 0.0;
-            double fw = 0.0;
-            double fh = 0.0;
-            if (ax_get_window_frame(sp->ax_ref, &fx, &fy, &fw, &fh) &&
-                !ax_is_frame_offscreen(&daemon->park_cfg, fx, fy, fw, fh,
-                                       AX_PARK_SLIVER_PX)) {
-                parked_ledger_forget_window(daemon, sp->window_id, true);
-            }
-        }
+    ParkRect restore;
+    if (sp->has_frame && sp->frame.width > 0.0 &&
+        sp->frame.height > 0.0) {
+        restore = (ParkRect){sp->frame.x, sp->frame.y, sp->frame.width,
+                             sp->frame.height};
+    } else {
+        TreeRect r = scratchpad_compute_frame(daemon, sp);
+        restore = (ParkRect){r.x, r.y, r.width, r.height};
     }
-    sp->visible = false;
+    if (pid > 0) {
+        (void)parked_ledger_record_park(daemon, sp->window_id, pid, restore);
+    }
+
+    bool previous = daemon->is_applying_layout;
+    daemon->is_applying_layout = true;
+    bool ok = ax_move_only(sp->ax_ref, px, py);
+    daemon->is_applying_layout = previous;
+    if (ok) {
+        ax_park_observe_move(&daemon->park_cfg, sp->ax_ref, px, py);
+        scratchpad_fsm_record_success(&sp->op_state, &sp->retry_count);
+        sp->suspended = false;
+        sp->visible = false;
+        TrackedWindow *tracked = tracked_get(daemon, sp->window_id);
+        if (tracked != NULL) {
+            tracked->is_hidden = true;
+        }
+        scratchpad_apply_success_guards(daemon);
+        return true;
+    }
+
+    if (sp->op_state != SP_OP_PENDING_PARK) {
+        scratchpad_fsm_request_park(&sp->op_state, &sp->retry_count);
+    }
+    scratchpad_record_pending_failure(daemon, slot, schedule);
     TrackedWindow *tracked = tracked_get(daemon, sp->window_id);
     if (tracked != NULL) {
-        tracked->is_hidden = ok;
+        tracked->is_hidden = false;
     }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    daemon->ignore_layout_events_until = now + LAYOUT_EVENT_COOLDOWN_SEC;
-    daemon->self_apply_guard_until = now + SELF_APPLY_GUARD_SEC;
-    return ok;
+    return false;
+}
+
+bool scratchpad_park_slot(Daemon *daemon, int slot)
+{
+    if (daemon == NULL || slot < 0 || slot >= SCRATCHPAD_SLOTS) {
+        return false;
+    }
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    if (sp->window_id == 0 || sp->ax_ref == NULL) {
+        return false;
+    }
+    if (sp->op_state != SP_OP_PENDING_PARK) {
+        scratchpad_fsm_request_park(&sp->op_state, &sp->retry_count);
+    }
+    return scratchpad_attempt_park(daemon, slot, true);
+}
+
+static bool scratchpad_attempt_show(Daemon *daemon, int slot,
+                                    bool focus_on_success, bool schedule)
+{
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    if (sp->window_id == 0 || sp->ax_ref == NULL) {
+        return false;
+    }
+    pid_t pid = scratchpad_slot_pid(sp);
+    bool app_hidden = pid > 0 && ax_pid_is_hidden(pid);
+    bool minimized = ax_window_is_minimized(sp->ax_ref);
+    if (app_hidden || minimized) {
+        scratchpad_fsm_suspend(&sp->op_state, &sp->retry_count,
+                               &sp->suspended);
+        return false;
+    }
+    if (!ax_is_window_valid(sp->ax_ref)) {
+        if (!scratchpad_process_alive(pid)) {
+            parked_ledger_forget_window(daemon, sp->window_id, true);
+            limbo_remove(&daemon->limbo, sp->window_id);
+            scratchpad_clear_slot(daemon, slot);
+            return false;
+        }
+        if (sp->op_state != SP_OP_PENDING_SHOW) {
+            scratchpad_fsm_request_show(&sp->op_state, &sp->retry_count);
+        }
+        scratchpad_record_pending_failure(daemon, slot, schedule);
+        return false;
+    }
+
+    TreeRect r = scratchpad_compute_frame(daemon, sp);
+    bool previous = daemon->is_applying_layout;
+    daemon->is_applying_layout = true;
+    bool ok = ax_move_resize(sp->ax_ref, CGRectMake(r.x, r.y, r.width, r.height));
+    daemon->is_applying_layout = previous;
+    if (!ok) {
+        if (sp->op_state != SP_OP_PENDING_SHOW) {
+            scratchpad_fsm_request_show(&sp->op_state, &sp->retry_count);
+        }
+        scratchpad_record_pending_failure(daemon, slot, schedule);
+        return false;
+    }
+    sp->frame = r;
+    sp->has_frame = true;
+    sp->visible = true;
+    scratchpad_fsm_record_success(&sp->op_state, &sp->retry_count);
+    sp->suspended = false;
+    TrackedWindow *tracked = tracked_get(daemon, sp->window_id);
+    if (tracked != NULL) {
+        tracked->is_hidden = false;
+    }
+    parked_ledger_forget_window(daemon, sp->window_id, true);
+    scratchpad_apply_success_guards(daemon);
+    if (focus_on_success) {
+        focus_window(daemon, sp->ax_ref);
+    }
+    return true;
 }
 
 bool scratchpad_show_slot(Daemon *daemon, int slot)
@@ -204,30 +350,89 @@ bool scratchpad_show_slot(Daemon *daemon, int slot)
     if (sp->window_id == 0 || sp->ax_ref == NULL) {
         return false;
     }
-    if (!ax_is_window_valid(sp->ax_ref)) {
-        scratchpad_clear_slot(daemon, slot);
+    if (sp->op_state != SP_OP_PENDING_SHOW) {
+        scratchpad_fsm_request_show(&sp->op_state, &sp->retry_count);
+    }
+    return scratchpad_attempt_show(daemon, slot, true, true);
+}
+
+void scratchpad_process_pending(Daemon *daemon)
+{
+    if (daemon == NULL) {
+        return;
+    }
+    bool need_retry = false;
+    for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
+        ScratchpadSlot *sp = &daemon->scratchpads[s];
+        if (sp->window_id == 0 || sp->ax_ref == NULL || sp->suspended) {
+            continue;
+        }
+        if (sp->op_state == SP_OP_IDLE) {
+            continue;
+        }
+        if (sp->retry_count >= SCRATCHPAD_MAX_RETRIES) {
+            ScratchpadOpState previous = sp->op_state;
+            sp->op_state = SP_OP_IDLE;
+            if (previous == SP_OP_PENDING_PARK &&
+                scratchpad_window_confirmed_onscreen(daemon, sp->ax_ref)) {
+                parked_ledger_forget_window(daemon, sp->window_id, true);
+            }
+            continue;
+        }
+        if (sp->op_state == SP_OP_PENDING_SHOW) {
+            if (!scratchpad_attempt_show(daemon, s, true, false) &&
+                sp->op_state == SP_OP_PENDING_SHOW && !sp->suspended) {
+                need_retry = true;
+            }
+        } else if (sp->op_state == SP_OP_PENDING_PARK) {
+            if (!scratchpad_attempt_park(daemon, s, false) &&
+                sp->op_state == SP_OP_PENDING_PARK && !sp->suspended) {
+                need_retry = true;
+            }
+        }
+    }
+    if (need_retry) {
+        request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
+    }
+}
+
+bool scratchpad_reattach_from_limbo(Daemon *daemon, int slot,
+                                    const LimboEntry *entry, pid_t pid,
+                                    AXUIElementRef element)
+{
+    if (daemon == NULL || slot < 0 || slot >= SCRATCHPAD_SLOTS ||
+        entry == NULL || element == NULL || entry->window_id == 0) {
         return false;
     }
-    TreeRect r = scratchpad_compute_frame(daemon, sp);
-    bool previous = daemon->is_applying_layout;
-    daemon->is_applying_layout = true;
-    bool ok = ax_move_resize(sp->ax_ref, CGRectMake(r.x, r.y, r.width, r.height));
-    daemon->is_applying_layout = previous;
-    if (!ok) {
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    if (sp->window_id != 0 && sp->window_id != entry->window_id) {
         return false;
     }
-    sp->frame = r;
-    sp->has_frame = true;
-    sp->visible = true;
+    if (sp->ax_ref != NULL) {
+        CFRelease(sp->ax_ref);
+        sp->ax_ref = NULL;
+    }
+    sp->window_id = entry->window_id;
+    sp->pid = pid;
+    sp->ax_ref = (AXUIElementRef)CFRetain(element);
+    sp->visible = !entry->was_hidden;
+    sp->has_frame = entry->has_saved_frame;
+    sp->frame = entry->has_saved_frame
+                    ? (TreeRect){entry->saved_frame.x,
+                                 entry->saved_frame.y,
+                                 entry->saved_frame.width,
+                                 entry->saved_frame.height}
+                    : (TreeRect){0.0, 0.0, 0.0, 0.0};
+    scratchpad_fsm_clear(&sp->op_state, &sp->retry_count, &sp->suspended);
+    observe_window(daemon, sp->window_id, pid, element);
     TrackedWindow *tracked = tracked_get(daemon, sp->window_id);
     if (tracked != NULL) {
-        tracked->is_hidden = false;
+        if (entry->has_saved_frame) {
+            tracked->saved_frame = sp->frame;
+            tracked->has_saved_frame = true;
+        }
+        tracked->is_hidden = !sp->visible;
     }
-    parked_ledger_forget_window(daemon, sp->window_id, true);
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    daemon->ignore_layout_events_until = now + LAYOUT_EVENT_COOLDOWN_SEC;
-    daemon->self_apply_guard_until = now + SELF_APPLY_GUARD_SEC;
-    focus_window(daemon, sp->ax_ref);
     return true;
 }
 
@@ -248,6 +453,8 @@ bool scratchpad_unmark_slot(Daemon *daemon, int slot)
     sp->visible = false;
     sp->has_frame = false;
     sp->frame = (TreeRect){0.0, 0.0, 0.0, 0.0};
+    scratchpad_fsm_clear(&sp->op_state, &sp->retry_count, &sp->suspended);
+    limbo_remove(&daemon->limbo, window_id);
 
     Desktop *desktop = &daemon->desktops[daemon->active_desktop];
     Node *insert_target = desktop_insert_target(desktop);
@@ -353,6 +560,8 @@ bool scratchpad_mark_focused(Daemon *daemon, int slot)
     sp->visible = false;
     sp->has_frame = has_saved;
     sp->frame = saved;
+    scratchpad_fsm_clear(&sp->op_state, &sp->retry_count, &sp->suspended);
+    limbo_remove(&daemon->limbo, window_id);
 
     (void)scratchpad_park_slot(daemon, slot);
     update_active_desktop(daemon);
@@ -372,24 +581,26 @@ void scratchpad_on_display_reconfig(Daemon *daemon)
         return;
     }
     ax_invalidate_park_cache();
+    bool need_retry = false;
     for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
         ScratchpadSlot *sp = &daemon->scratchpads[s];
-        if (sp->window_id == 0 || sp->ax_ref == NULL) {
+        if (sp->window_id == 0 || sp->ax_ref == NULL || sp->suspended) {
             continue;
         }
         if (sp->visible) {
-            TreeRect r = scratchpad_compute_frame(daemon, sp);
-            bool previous = daemon->is_applying_layout;
-            daemon->is_applying_layout = true;
-            if (ax_move_resize(sp->ax_ref,
-                               CGRectMake(r.x, r.y, r.width, r.height))) {
-                sp->frame = r;
-                sp->has_frame = true;
+            if (!scratchpad_attempt_show(daemon, s, false, false) &&
+                sp->op_state == SP_OP_PENDING_SHOW && !sp->suspended) {
+                need_retry = true;
             }
-            daemon->is_applying_layout = previous;
         } else {
-            (void)scratchpad_park_slot(daemon, s);
+            if (!scratchpad_attempt_park(daemon, s, false) &&
+                sp->op_state == SP_OP_PENDING_PARK && !sp->suspended) {
+                need_retry = true;
+            }
         }
+    }
+    if (need_retry) {
+        request_retry_layout(daemon, RETRY_SYNC_DELAY_SEC);
     }
 }
 
@@ -407,9 +618,17 @@ void scratchpad_restore_all_visible(Daemon *daemon)
             continue;
         }
         TreeRect r = scratchpad_compute_frame(daemon, sp);
-        if (ax_move_resize(sp->ax_ref,
-                           CGRectMake(r.x, r.y, r.width, r.height))) {
+        bool previous = daemon->is_applying_layout;
+        daemon->is_applying_layout = true;
+        bool ok = ax_move_resize(sp->ax_ref,
+                                 CGRectMake(r.x, r.y, r.width, r.height));
+        daemon->is_applying_layout = previous;
+        if (ok) {
+            sp->frame = r;
+            sp->has_frame = true;
             sp->visible = true;
+            scratchpad_fsm_record_success(&sp->op_state, &sp->retry_count);
+            sp->suspended = false;
             TrackedWindow *tracked = tracked_get(daemon, sp->window_id);
             if (tracked != NULL) {
                 tracked->is_hidden = false;

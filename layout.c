@@ -1357,6 +1357,173 @@ static AxWindow *ax_window_list_find(AxWindowList *list, uint32_t window_id)
     return NULL;
 }
 
+typedef struct {
+    pid_t pids[64];
+    bool hidden[64];
+    size_t count;
+} PidHiddenCache;
+
+static bool pid_hidden_cached(PidHiddenCache *cache, pid_t pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    for (size_t i = 0; i < cache->count; i++) {
+        if (cache->pids[i] == pid) {
+            return cache->hidden[i];
+        }
+    }
+    bool hidden = ax_pid_is_hidden(pid);
+    if (cache->count < 64) {
+        cache->pids[cache->count] = pid;
+        cache->hidden[cache->count] = hidden;
+        cache->count++;
+    }
+    return hidden;
+}
+
+static bool layout_process_alive(pid_t pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    uint64_t sec = 0;
+    uint64_t usec = 0;
+    return ax_get_process_start_time(pid, &sec, &usec);
+}
+
+static bool limbo_entry_matches_live(const LimboEntry *entry, pid_t live_pid)
+{
+    if (entry == NULL || entry->pid <= 0 || live_pid <= 0 ||
+        entry->pid != live_pid) {
+        return false;
+    }
+    uint64_t sec = 0;
+    uint64_t usec = 0;
+    if (!ax_get_process_start_time(live_pid, &sec, &usec)) {
+        return false;
+    }
+    if (entry->proc_start_sec != 0 || entry->proc_start_usec != 0) {
+        if (sec != entry->proc_start_sec || usec != entry->proc_start_usec) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void limbo_prune_dead(Daemon *daemon)
+{
+    if (daemon->limbo.count == 0) {
+        return;
+    }
+    size_t kept = 0;
+    bool forgot = false;
+    for (size_t i = 0; i < daemon->limbo.count; i++) {
+        LimboEntry entry = daemon->limbo.entries[i];
+        bool alive = false;
+        if (entry.pid > 0) {
+            uint64_t sec = 0;
+            uint64_t usec = 0;
+            if (ax_get_process_start_time(entry.pid, &sec, &usec)) {
+                if (entry.proc_start_sec == 0 && entry.proc_start_usec == 0) {
+                    alive = true;
+                } else {
+                    alive = sec == entry.proc_start_sec &&
+                            usec == entry.proc_start_usec;
+                }
+            }
+        }
+        if (alive) {
+            if (kept != i) {
+                daemon->limbo.entries[kept] = entry;
+            }
+            kept++;
+        } else {
+            parked_ledger_forget_window(daemon, entry.window_id, false);
+            forgot = true;
+        }
+    }
+    daemon->limbo.count = kept;
+    if (forgot) {
+        parked_ledger_flush(daemon);
+    }
+}
+
+static bool limbo_enter_node(Daemon *daemon, int desktop_index, Node *node,
+                             pid_t pid, LimboReason reason)
+{
+    if (node == NULL || node->window_id == 0) {
+        return false;
+    }
+    LimboEntry entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.window_id = node->window_id;
+    entry.pid = pid;
+    if (pid > 0) {
+        (void)ax_get_process_start_time(pid, &entry.proc_start_sec,
+                                        &entry.proc_start_usec);
+    }
+    entry.desktop_index = desktop_index;
+    entry.floating = node->floating;
+    TrackedWindow *tracked = tracked_get(daemon, node->window_id);
+    entry.was_hidden = node->hidden ||
+                       (tracked != NULL && tracked->is_hidden);
+    if (tracked != NULL && tracked->has_saved_frame &&
+        tracked->saved_frame.width > 0.0 &&
+        tracked->saved_frame.height > 0.0) {
+        entry.has_saved_frame = true;
+        entry.saved_frame = (ParkRect){tracked->saved_frame.x,
+                                       tracked->saved_frame.y,
+                                       tracked->saved_frame.width,
+                                       tracked->saved_frame.height};
+    } else if (node->rect.width > 0.0 && node->rect.height > 0.0) {
+        entry.has_saved_frame = true;
+        entry.saved_frame = (ParkRect){node->rect.x, node->rect.y,
+                                       node->rect.width, node->rect.height};
+    }
+    entry.scratchpad_slot = -1;
+    entry.reason = reason;
+    entry.entered_at = CFAbsoluteTimeGetCurrent();
+    return limbo_upsert(&daemon->limbo, &entry);
+}
+
+static void limbo_mirror_scratchpad(Daemon *daemon, int slot,
+                                    LimboReason reason, pid_t pid)
+{
+    if (slot < 0 || slot >= SCRATCHPAD_SLOTS) {
+        return;
+    }
+    ScratchpadSlot *sp = &daemon->scratchpads[slot];
+    if (sp->window_id == 0) {
+        return;
+    }
+    LimboEntry entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.window_id = sp->window_id;
+    entry.pid = pid > 0 ? pid : sp->pid;
+    if (entry.pid > 0) {
+        (void)ax_get_process_start_time(entry.pid, &entry.proc_start_sec,
+                                        &entry.proc_start_usec);
+    }
+    entry.desktop_index = daemon->active_desktop;
+    if (entry.desktop_index < 0 || entry.desktop_index >= DESKTOP_COUNT) {
+        entry.desktop_index = 0;
+    }
+    entry.floating = true;
+    entry.was_hidden = !sp->visible;
+    if (sp->has_frame && sp->frame.width > 0.0 && sp->frame.height > 0.0) {
+        entry.has_saved_frame = true;
+        entry.saved_frame = (ParkRect){sp->frame.x, sp->frame.y,
+                                       sp->frame.width, sp->frame.height};
+    }
+    entry.scratchpad_slot = slot;
+    entry.reason = reason;
+    entry.entered_at = CFAbsoluteTimeGetCurrent();
+    if (limbo_upsert(&daemon->limbo, &entry)) {
+        scratchpad_clear_slot(daemon, slot);
+    }
+}
+
 bool sync_windows(Daemon *daemon, bool initial)
 {
     if (daemon->syncing || daemon->is_applying_layout) {
@@ -1390,6 +1557,13 @@ bool sync_windows(Daemon *daemon, bool initial)
     bool changed = false;
     bool removed_active_focus = false;
 
+    PidHiddenCache hidden_cache;
+    memset(&hidden_cache, 0, sizeof(hidden_cache));
+    CFAbsoluteTime limbo_now = CFAbsoluteTimeGetCurrent();
+    (void)limbo_prune_expired(&daemon->limbo, limbo_now,
+                              LIMBO_TRANSIENT_TTL_SEC);
+    limbo_prune_dead(daemon);
+
     WindowIdList existing;
     existing.items = NULL;
     existing.count = 0;
@@ -1415,15 +1589,17 @@ bool sync_windows(Daemon *daemon, bool initial)
         bool minimized = false;
         bool fullscreen = false;
         bool app_hidden = false;
+        pid_t pid = sp->pid;
         if (match != NULL && match->element != NULL) {
             if (ax_ref == NULL || !CFEqual(ax_ref, match->element)) {
                 if (sp->ax_ref != NULL) {
                     CFRelease(sp->ax_ref);
                 }
                 sp->ax_ref = (AXUIElementRef)CFRetain(match->element);
-                sp->pid = match->pid;
                 ax_ref = sp->ax_ref;
             }
+            pid = match->pid > 0 ? match->pid : pid;
+            sp->pid = pid;
             valid = true;
             alive = true;
             if (ax_ref != NULL) {
@@ -1435,32 +1611,80 @@ bool sync_windows(Daemon *daemon, bool initial)
                 minimized = ax_window_is_minimized(ax_ref);
                 fullscreen = ax_window_is_fullscreen(ax_ref);
             }
-            pid_t pid = sp->pid;
             if (pid <= 0 && ax_ref != NULL &&
                 AXUIElementGetPid(ax_ref, &pid) != kAXErrorSuccess) {
                 pid = 0;
             }
-            app_hidden = pid > 0 && ax_pid_is_hidden(pid);
         }
+        app_hidden = pid_hidden_cached(&hidden_cache, pid);
         if (in_wake_grace) {
             if (!valid || (!in_live && !alive)) {
                 need_retry = true;
             }
             continue;
         }
-        bool remove_sp = false;
-        if (minimized || app_hidden || !valid) {
-            remove_sp = true;
-        } else {
-            if (fullscreen || (!in_live && !alive)) {
-                remove_sp = true;
-            }
-        }
-        if (remove_sp) {
-            if (!valid || fullscreen || (!in_live && !alive)) {
-                parked_ledger_forget_window(daemon, sp->window_id, true);
-            }
+        if (fullscreen) {
+            parked_ledger_forget_window(daemon, sp->window_id, true);
+            limbo_remove(&daemon->limbo, sp->window_id);
             scratchpad_clear_slot(daemon, s);
+            continue;
+        }
+        if (minimized || app_hidden) {
+            LimboReason reason = app_hidden ? LIMBO_APP_HIDDEN
+                                            : LIMBO_MINIMIZED;
+            if (valid && ax_ref != NULL) {
+                scratchpad_fsm_suspend(&sp->op_state, &sp->retry_count,
+                                       &sp->suspended);
+                sp->suspended = true;
+                continue;
+            }
+            if (pid > 0 && layout_process_alive(pid)) {
+                limbo_mirror_scratchpad(daemon, s, reason, pid);
+            } else if (!in_live && !alive) {
+                parked_ledger_forget_window(daemon, sp->window_id, true);
+                limbo_remove(&daemon->limbo, sp->window_id);
+                scratchpad_clear_slot(daemon, s);
+            } else if (pid > 0) {
+                limbo_mirror_scratchpad(daemon, s, reason, pid);
+            } else {
+                parked_ledger_forget_window(daemon, sp->window_id, true);
+                limbo_remove(&daemon->limbo, sp->window_id);
+                scratchpad_clear_slot(daemon, s);
+            }
+            continue;
+        }
+        if (!valid) {
+            if (pid > 0 && layout_process_alive(pid)) {
+                LimboReason reason =
+                    ax_pid_is_throttled_status(pid) ? LIMBO_THROTTLED
+                                                    : LIMBO_TRANSIENT;
+                limbo_mirror_scratchpad(daemon, s, reason, pid);
+                need_retry = true;
+            } else {
+                parked_ledger_forget_window(daemon, sp->window_id, true);
+                limbo_remove(&daemon->limbo, sp->window_id);
+                scratchpad_clear_slot(daemon, s);
+            }
+            continue;
+        }
+        if (!in_live && !alive) {
+            if (pid > 0 && layout_process_alive(pid)) {
+                LimboReason reason =
+                    ax_pid_is_throttled_status(pid) ? LIMBO_THROTTLED
+                                                    : LIMBO_TRANSIENT;
+                limbo_mirror_scratchpad(daemon, s, reason, pid);
+                need_retry = true;
+            } else {
+                parked_ledger_forget_window(daemon, sp->window_id, true);
+                limbo_remove(&daemon->limbo, sp->window_id);
+                scratchpad_clear_slot(daemon, s);
+            }
+            continue;
+        }
+        if (sp->suspended) {
+            scratchpad_fsm_resume(&sp->op_state, &sp->retry_count,
+                                  &sp->suspended);
+            sp->suspended = false;
         }
     }
 
@@ -1480,6 +1704,10 @@ bool sync_windows(Daemon *daemon, bool initial)
         bool minimized = false;
         bool fullscreen = false;
         bool app_hidden = false;
+        pid_t pid = 0;
+        if (!tracked_get_pid(daemon, window_id, &pid)) {
+            pid = 0;
+        }
 
         if (match != NULL && match->element != NULL) {
             if (ax_ref == NULL || !CFEqual(ax_ref, match->element)) {
@@ -1488,6 +1716,9 @@ bool sync_windows(Daemon *daemon, bool initial)
                     ax_ref = (AXUIElementRef)node->ax_ref;
                     changed = true;
                 }
+            }
+            if (match->pid > 0) {
+                pid = match->pid;
             }
             valid = true;
             alive = true;
@@ -1500,14 +1731,12 @@ bool sync_windows(Daemon *daemon, bool initial)
                 minimized = ax_window_is_minimized(ax_ref);
                 fullscreen = ax_window_is_fullscreen(ax_ref);
             }
-            pid_t pid = 0;
-            if (!tracked_get_pid(daemon, window_id, &pid) &&
-                ax_ref != NULL &&
+            if (pid <= 0 && ax_ref != NULL &&
                 AXUIElementGetPid(ax_ref, &pid) != kAXErrorSuccess) {
                 pid = 0;
             }
-            app_hidden = pid > 0 && ax_pid_is_hidden(pid);
         }
+        app_hidden = pid_hidden_cached(&hidden_cache, pid);
 
         if (in_wake_grace) {
             if (!valid || (!in_live && !alive)) {
@@ -1517,16 +1746,48 @@ bool sync_windows(Daemon *daemon, bool initial)
         }
         bool remove_node = false;
         bool record_destroy = false;
+        bool confirmed_destroy = false;
+        bool enter_limbo = false;
+        LimboReason limbo_reason = LIMBO_TRANSIENT;
         if (minimized || app_hidden) {
             remove_node = true;
+            limbo_reason = app_hidden ? LIMBO_APP_HIDDEN : LIMBO_MINIMIZED;
+            if (pid > 0 && layout_process_alive(pid)) {
+                enter_limbo = true;
+            } else if (pid > 0) {
+                record_destroy = true;
+                confirmed_destroy = true;
+            }
         } else if (!valid) {
             remove_node = true;
-            record_destroy = true;
             need_retry = true;
-        } else {
-            if (fullscreen || (!in_live && !alive)) {
-                remove_node = true;
+            if (pid > 0 && layout_process_alive(pid)) {
+                enter_limbo = true;
+                limbo_reason = ax_pid_is_throttled_status(pid)
+                                   ? LIMBO_THROTTLED
+                                   : LIMBO_TRANSIENT;
+            } else if (pid > 0) {
                 record_destroy = true;
+                confirmed_destroy = true;
+            } else {
+                record_destroy = true;
+                confirmed_destroy = true;
+            }
+        } else if (fullscreen) {
+            remove_node = true;
+            record_destroy = true;
+            confirmed_destroy = true;
+        } else if (!in_live && !alive) {
+            remove_node = true;
+            if (pid > 0 && layout_process_alive(pid)) {
+                enter_limbo = true;
+                need_retry = true;
+                limbo_reason = ax_pid_is_throttled_status(pid)
+                                   ? LIMBO_THROTTLED
+                                   : LIMBO_TRANSIENT;
+            } else {
+                record_destroy = true;
+                confirmed_destroy = true;
             }
         }
         if (!remove_node) {
@@ -1535,6 +1796,12 @@ bool sync_windows(Daemon *daemon, bool initial)
         if (desktop_index == daemon->active_desktop &&
             daemon->desktops[desktop_index].focused_window_id == window_id) {
             removed_active_focus = true;
+        }
+        if (enter_limbo) {
+            (void)limbo_enter_node(daemon, desktop_index, node, pid,
+                                   limbo_reason);
+        } else if (confirmed_destroy) {
+            limbo_remove(&daemon->limbo, window_id);
         }
         if (record_destroy) {
             pid_t destroyed_pid = 0;
@@ -1688,47 +1955,84 @@ bool sync_windows(Daemon *daemon, bool initial)
                 continue;
             }
 
-            RuleState rule_state = RULE_STATE_NONE;
-            int rule_desktop = -1;
-            resolve_window_rule(daemon, list.windows[i].pid,
-                                list.windows[i].element, &rule_state,
-                                &rule_desktop);
-            if (rule_state == RULE_STATE_IGNORE) {
-                if (!ignored_cache_add(daemon, window_id)) {
-                    need_retry = true;
-                }
-                continue;
-            }
-
-            bool floating = false;
-            if (rule_state == RULE_STATE_FLOATING) {
-                floating = true;
-            } else if (rule_state == RULE_STATE_TILED) {
-                floating = false;
-            } else if (rule_state == RULE_STATE_NONE) {
-                AxWindowKind kind =
-                    ax_classify_window(list.windows[i].element);
-                if (kind == AX_WIN_INVALID || kind == AX_WIN_UNKNOWN) {
-                    need_retry = true;
-                    if (daemon->retry_sync_attempts <= 1 &&
-                        retry_delay > FAST_RETRY_SYNC_DELAY_SEC) {
-                        retry_delay = FAST_RETRY_SYNC_DELAY_SEC;
-                    }
+            bool have_limbo = false;
+            LimboEntry limbo_entry;
+            memset(&limbo_entry, 0, sizeof(limbo_entry));
+            if (limbo_find(&daemon->limbo, window_id) != NULL) {
+                pid_t live_pid = list.windows[i].pid;
+                if (pid_hidden_cached(&hidden_cache, live_pid) ||
+                    ax_window_is_minimized(list.windows[i].element)) {
                     continue;
                 }
-                if (kind == AX_WIN_DIALOG_OR_POPUP) {
+                if (limbo_take(&daemon->limbo, window_id, &limbo_entry) &&
+                    limbo_entry_matches_live(&limbo_entry, live_pid)) {
+                    if (limbo_entry.scratchpad_slot >= 0 &&
+                        limbo_entry.scratchpad_slot < SCRATCHPAD_SLOTS) {
+                        int slot = limbo_entry.scratchpad_slot;
+                        ScratchpadSlot *sp = &daemon->scratchpads[slot];
+                        if ((sp->window_id == 0 ||
+                             sp->window_id == window_id) &&
+                            scratchpad_reattach_from_limbo(
+                                daemon, slot, &limbo_entry, live_pid,
+                                list.windows[i].element)) {
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    have_limbo = true;
+                }
+            }
+
+            RuleState rule_state = RULE_STATE_NONE;
+            int rule_desktop = -1;
+            bool floating = have_limbo ? limbo_entry.floating : false;
+            if (!have_limbo) {
+                resolve_window_rule(daemon, list.windows[i].pid,
+                                    list.windows[i].element, &rule_state,
+                                    &rule_desktop);
+                if (rule_state == RULE_STATE_IGNORE) {
                     if (!ignored_cache_add(daemon, window_id)) {
                         need_retry = true;
                     }
                     continue;
                 }
-                floating = kind == AX_WIN_NON_RESIZABLE;
+                if (rule_state == RULE_STATE_FLOATING) {
+                    floating = true;
+                } else if (rule_state == RULE_STATE_TILED) {
+                    floating = false;
+                } else if (rule_state == RULE_STATE_NONE) {
+                    AxWindowKind kind =
+                        ax_classify_window(list.windows[i].element);
+                    if (kind == AX_WIN_INVALID || kind == AX_WIN_UNKNOWN) {
+                        need_retry = true;
+                        if (daemon->retry_sync_attempts <= 1 &&
+                            retry_delay > FAST_RETRY_SYNC_DELAY_SEC) {
+                            retry_delay = FAST_RETRY_SYNC_DELAY_SEC;
+                        }
+                        continue;
+                    }
+                    if (kind == AX_WIN_DIALOG_OR_POPUP) {
+                        if (!ignored_cache_add(daemon, window_id)) {
+                            need_retry = true;
+                        }
+                        continue;
+                    }
+                    floating = kind == AX_WIN_NON_RESIZABLE;
+                }
             }
 
-            int target_index = rule_desktop >= 0 ? rule_desktop
+            int target_index;
+            if (have_limbo) {
+                target_index = limbo_entry.desktop_index;
+                if (target_index < 0 || target_index >= DESKTOP_COUNT) {
+                    target_index = daemon->active_desktop;
+                }
+            } else {
+                target_index = rule_desktop >= 0 ? rule_desktop
                                                  : daemon->active_desktop;
-            if (target_index < 0 || target_index >= DESKTOP_COUNT) {
-                target_index = daemon->active_desktop;
+                if (target_index < 0 || target_index >= DESKTOP_COUNT) {
+                    target_index = daemon->active_desktop;
+                }
             }
 
             bool have_saved = false;
@@ -1739,7 +2043,17 @@ bool sync_windows(Daemon *daemon, bool initial)
             char cached_title[256] = {0};
             bool have_cached_app_id = false;
             bool have_cached_title = false;
-            if (daemon->restoring_state) {
+            if (have_limbo) {
+                have_saved = true;
+                saved_has_frame = limbo_entry.has_saved_frame;
+                saved_weight = 1.0;
+                if (limbo_entry.has_saved_frame) {
+                    saved_frame = (TreeRect){limbo_entry.saved_frame.x,
+                                             limbo_entry.saved_frame.y,
+                                             limbo_entry.saved_frame.width,
+                                             limbo_entry.saved_frame.height};
+                }
+            } else if (daemon->restoring_state) {
                 SavedWindow *saved = NULL;
                 if (restore_order != NULL) {
                     if (restore_order[order_idx].eligible) {
@@ -1881,6 +2195,15 @@ bool sync_windows(Daemon *daemon, bool initial)
                     }
                     tracked->is_hidden = false;
                 }
+                if (have_limbo) {
+                    if (limbo_entry.has_saved_frame) {
+                        tracked->saved_frame = saved_frame;
+                        tracked->has_saved_frame = true;
+                    }
+                    tracked->is_hidden =
+                        limbo_entry.was_hidden ||
+                        target_index != daemon->active_desktop;
+                }
             }
             desktop_set_focus(desktop, window_id);
             if (target_index != daemon->active_desktop) {
@@ -1930,6 +2253,7 @@ bool sync_windows(Daemon *daemon, bool initial)
         daemon->retry_layout_needed = false;
         daemon->retry_sync_attempts = 0;
     }
+    scratchpad_process_pending(daemon);
     return true;
 }
 
@@ -2300,9 +2624,11 @@ bool repark_hidden_windows(Daemon *daemon)
         }
     }
     for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
-        if (daemon->scratchpads[s].window_id != 0 &&
-            !daemon->scratchpads[s].visible) {
-            if (!scratchpad_park_slot(daemon, s)) {
+        ScratchpadSlot *sp = &daemon->scratchpads[s];
+        if (sp->window_id != 0 && !sp->visible && !sp->suspended) {
+            if (!scratchpad_park_slot(daemon, s) &&
+                !sp->suspended &&
+                sp->op_state != SP_OP_IDLE) {
                 ok = false;
             }
         }
@@ -3909,7 +4235,10 @@ void restore_hidden_windows(Daemon *daemon)
     }
     for (int s = 0; s < SCRATCHPAD_SLOTS; s++) {
         ScratchpadSlot *sp = &daemon->scratchpads[s];
-        if (sp->window_id == 0 || sp->ax_ref == NULL || sp->visible) {
+        if (sp->window_id == 0 || sp->ax_ref == NULL) {
+            continue;
+        }
+        if (sp->visible && sp->op_state != SP_OP_PENDING_SHOW) {
             continue;
         }
         ParkRect saved = {0.0, 0.0, 0.0, 0.0};

@@ -4,6 +4,7 @@
 /test_tree
 /test_park_geom
 /test_parked_ledger
+/test_limbo
 *.o
 *.dSYM/
 .DS_Store

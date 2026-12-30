@@ -324,6 +324,7 @@ int main(int argc, char **argv)
     daemon.socket_bound = false;
     parked_ledger_init(&daemon.parked_ledger);
     daemon.parked_ledger_dirty = false;
+    limbo_init(&daemon.limbo);
     int lock_status = acquire_instance_lock(&daemon);
     if (lock_status != 0) {
         return lock_status;

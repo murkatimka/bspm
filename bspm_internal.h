@@ -11,6 +11,7 @@
 #include <sys/types.h>
 
 #include "ax.h"
+#include "limbo.h"
 #include "parked_ledger.h"
 #include "tree.h"
 
@@ -54,6 +55,9 @@ typedef struct {
     bool visible;
     bool has_frame;
     TreeRect frame;
+    ScratchpadOpState op_state;
+    int retry_count;
+    bool suspended;
 } ScratchpadSlot;
 
 typedef enum {
@@ -222,6 +226,7 @@ typedef struct Daemon {
 
     ParkedLedger parked_ledger;
     bool parked_ledger_dirty;
+    LimboList limbo;
 
     int subscribers[8];
     char last_status[128];
@@ -404,6 +409,10 @@ bool scratchpad_unmark_slot(Daemon *daemon, int slot);
 bool scratchpad_mark_focused(Daemon *daemon, int slot);
 void scratchpad_on_display_reconfig(Daemon *daemon);
 void scratchpad_restore_all_visible(Daemon *daemon);
+void scratchpad_process_pending(Daemon *daemon);
+bool scratchpad_reattach_from_limbo(Daemon *daemon, int slot,
+                                    const LimboEntry *entry, pid_t pid,
+                                    AXUIElementRef element);
 
 /* tracked.c */
 void tracked_set(Daemon *daemon, uint32_t window_id, pid_t pid);

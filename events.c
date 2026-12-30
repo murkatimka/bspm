@@ -541,6 +541,14 @@ void ws_on_app_terminate(pid_t pid, void *ctx)
     }
     bool had_observer = find_observer(daemon, pid) != NULL;
     launch_watch_remove_pid(pid);
+    for (size_t i = 0; i < daemon->limbo.count; i++) {
+        if (daemon->limbo.entries[i].pid == pid) {
+            parked_ledger_forget_window(daemon,
+                                        daemon->limbo.entries[i].window_id,
+                                        true);
+        }
+    }
+    (void)limbo_remove_pid(&daemon->limbo, pid);
     remove_observer(daemon, pid);
     if (had_observer && !daemon_display_unavailable(daemon)) {
         request_retry_sync(daemon, FAST_RETRY_SYNC_DELAY_SEC);
@@ -1133,6 +1141,7 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
                                    ? daemon->scratchpads[sp_slot].pid
                                    : destroyed_pid;
                 parked_ledger_forget_window(daemon, sp_wid, true);
+                limbo_remove(&daemon->limbo, sp_wid);
                 scratchpad_clear_slot(daemon, sp_slot);
                 record_window_destroyed(daemon, sp_pid);
                 cancel_pending_focus_for_destroy(daemon, sp_pid, sp_wid);
@@ -1140,6 +1149,12 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
                     ensure_active_focus_after_change(daemon, sp_wid);
                 }
                 return;
+            }
+            uint32_t destroyed_wid = 0;
+            if (ax_get_window_id(element, &destroyed_wid) &&
+                destroyed_wid != 0) {
+                parked_ledger_forget_window(daemon, destroyed_wid, true);
+                limbo_remove(&daemon->limbo, destroyed_wid);
             }
             record_window_destroyed(daemon, destroyed_pid);
             cancel_pending_focus_for_destroy(daemon, destroyed_pid, 0);
@@ -1164,6 +1179,7 @@ static void daemon_event_callback(AXObserverRef observer, AXUIElementRef element
         uint32_t destroyed_window_id = node->window_id;
         record_window_destroyed(daemon, pid);
         parked_ledger_forget_window(daemon, destroyed_window_id, true);
+        limbo_remove(&daemon->limbo, destroyed_window_id);
         cancel_pending_focus_for_destroy(daemon, pid, destroyed_window_id);
 
         bool on_active = desktop_index == daemon->active_desktop;
@@ -1334,6 +1350,9 @@ static void retry_sync_timer_cb(CFRunLoopTimerRef timer, void *info)
         }
     }
     d->in_retry_sync = false;
+    if (!sync_ran) {
+        scratchpad_process_pending(d);
+    }
 
     if (d->retry_needed || !ok) {
         d->retry_needed = true;

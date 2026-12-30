@@ -1,32 +1,32 @@
 # bspm
 
-A minimal, keyboard-driven tiling window manager for macOS written in pure C17.
+Tiling window manager for macOS.
 
 ![bspm demo](assets/demo.svg)
 
-- **`bspm`** — Single-threaded daemon (`CFRunLoopRun`) linking only public macOS frameworks (`ApplicationServices`, `CoreFoundation`, `CoreGraphics`). Supports BSP and Master/Stack layouts across 9 virtual desktops.
-- **`bspc`** — C17 CLI client talking to `bspm` over a private Unix socket.
-- **`bspm-bar`** — Optional AppKit menu bar utility for switching desktops, toggling layouts, and showing transient status notices.
+- `bspm` - daemon (BSP and Master/Stack layouts, 9 virtual desktops)
+- `bspc` - CLI client over a local Unix socket
+- `bspm-bar` - optional menu bar indicator for desktops and layout status
 
-Zero external dependencies. No private frameworks. No built-in keylogger (pair `bspc` with `skhd` or similar).
+Pair `bspc` with `skhd` (or any other hotkey daemon) for keybindings.
 
-## Quick Install
+## Install
 
 ```sh
 curl -fsSL https://murkatimka.github.io/install.sh | sh -s -- bspm
 ```
 
-Skip `skhd` if you already use another hotkey daemon:
+Without `skhd`:
 
 ```sh
 curl -fsSL https://murkatimka.github.io/install.sh | sh -s -- bspm --no-skhd
 ```
 
-> Existing `~/.config/bspm/bspmrc`, `skhd`, and `~/.skhdrc` are preserved.
+Existing `~/.config/bspm/bspmrc`, `skhd`, and `~/.skhdrc` are left untouched.
 
 ## Build
 
-Requires macOS with Xcode Command Line Tools (`clang`, `make`) and Accessibility permission granted to `bspm` in **System Settings → Privacy & Security → Accessibility**.
+Requires Xcode Command Line Tools (`clang`, `make`) and Accessibility access for `bspm` in **System Settings -> Privacy & Security -> Accessibility**.
 
 ```zsh
 make
@@ -34,13 +34,13 @@ make test
 sudo ln -sfn "$PWD/bspc" /usr/local/bin/bspc
 ```
 
-If a codesigning identity named `bspm-codesign` exists in your keychain, `make` signs `bspm` automatically so Accessibility trust persists across rebuilds (override via `CODESIGN_IDENTITY="..." make`).
+If a signing identity named `bspm-codesign` exists in your keychain, `make` signs `bspm` automatically so Accessibility permission survives rebuilds. Override it with `CODESIGN_IDENTITY="..." make`.
 
 ## Setup
 
-### Startup script (`bspmrc`)
+### `bspmrc`
 
-On launch, `bspm` executes `~/.config/bspm/bspmrc` if present and executable (`chmod +x`), with its own directory prepended to `PATH`:
+On startup, `bspm` runs `~/.config/bspm/bspmrc` if it exists and is executable (`chmod +x`), with its own directory prepended to `PATH`:
 
 ```sh
 #!/bin/sh
@@ -52,9 +52,9 @@ bspc config park_corner bottom-right
 bspc rule -a "System Settings" state=floating
 ```
 
-### Hotkeys (`skhd`)
+### `skhd`
 
-Copy `examples/skhdrc.example` to `~/.skhdrc` for ready-to-use navigation, resizing, layout, and desktop bindings:
+Copy the sample bindings to `~/.skhdrc`:
 
 ```zsh
 cp examples/skhdrc.example ~/.skhdrc
@@ -62,7 +62,7 @@ cp examples/skhdrc.example ~/.skhdrc
 
 ### `launchd`
 
-Copy the templates from `examples/` to `~/Library/LaunchAgents/` (without `.example`), update the paths, and load them:
+Copy the plist templates from `examples/` to `~/Library/LaunchAgents/` (drop `.example`), adjust the paths, and load them:
 
 ```zsh
 launchctl load ~/Library/LaunchAgents/com.local.bspm.plist
@@ -108,11 +108,17 @@ launchctl load ~/Library/LaunchAgents/com.local.bspm-bar.plist
 | `bspc query -d \| -D \| -s` | Print active desktop, desktop counts, or full status |
 | `bspc subscribe` | Stream live status and warning events |
 
+### Recovery
+
+| Command | Action |
+| --- | --- |
+| `bspm --rescue` | Restore windows left off-screen by an unclean exit without starting the daemon |
+
 ## Notes
 
-- **Mouse snap-back:** Dragging a tiled window snaps it back into place on release and flashes a brief notice in `bspm-bar`; floating windows drag freely.
-- **Security & state:** Socket and state live under `~/Library/Application Support/bspm/` (`0700` dir, `0600` files, atomic `O_NOFOLLOW` I/O). Override socket path with `BSPM_SOCKET`. State stores local window metadata (including titles) strictly on disk for restart/reboot recovery.
-- **Reboot recovery:** Apps that open late after login may land on the active desktop; identical-title windows of the same app may swap slots.
+- Runtime files (`bspm.sock`, `bspm.lock`, `bspm.state`, `bspm.parked`) are stored in `~/Library/Application Support/bspm/`. Override the socket path with `BSPM_SOCKET`.
+- On clean exit (`SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`), `bspm` moves parked windows back on-screen. If it gets killed hard, the next launch (or `bspm --rescue`) replays `bspm.parked` automatically.
+- Dragging a tiled window with the mouse snaps it back on release; floating windows drag freely.
 
 ## License
 
